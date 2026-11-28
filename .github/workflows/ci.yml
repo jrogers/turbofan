@@ -40,6 +40,16 @@ jobs:
           tool: cargo-semver-checks
       - run: cargo semver-checks -p turbofan --features tls,testing
       - run: cargo semver-checks -p turbofan-sbe
+      # No 0.x dependency's type in the public API (scripts/public-deps.py).
+      - run: |
+          for p in turbofan turbofan-sbe; do
+            cargo doc -p "$p" --no-deps --all-features --quiet
+          done
+          python3 -I scripts/public-deps.py turbofan turbofan_sbe
+        env:
+          RUSTC_BOOTSTRAP: 1
+          CARGO_TARGET_DIR: target/public-deps
+          RUSTDOCFLAGS: -Z unstable-options --output-format json
 
   # The simulation's fixed seeds (crates/turbofan/tests/sim.rs), a release build: a failure
   # prints SIM_SEED=<n>, which replays it.

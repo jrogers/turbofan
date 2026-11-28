@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The checks a change must pass: formatting, clippy, tests, rustdoc, cargo-deny and cargo-semver-checks,
-# stopping at the first failure.
+# The checks a change must pass: formatting, clippy, tests, rustdoc, no 0.x dependency in the public API,
+# cargo-deny and cargo-semver-checks, stopping at the first failure.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 echo "== fmt";    cargo fmt --all --check
@@ -13,6 +13,14 @@ echo "== fuzz";   cargo fmt --manifest-path crates/turbofan/fuzz/Cargo.toml --ch
 echo "== test";   cargo test --workspace --lib
 echo "== test, all features"; cargo test --workspace --all-features
 echo "== doc";    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+# No 0.x dependency's type in the public API (scripts/public-deps.py), from rustdoc's JSON: unstable,
+# so RUSTC_BOOTSTRAP on stable, as cargo-semver-checks does, in a target of its own.
+echo "== public deps"
+for p in turbofan turbofan-sbe; do
+    RUSTC_BOOTSTRAP=1 CARGO_TARGET_DIR=target/public-deps RUSTDOCFLAGS="-Z unstable-options --output-format json" \
+        cargo doc -p "$p" --no-deps --all-features --quiet
+done
+python3 -I scripts/public-deps.py turbofan turbofan_sbe
 echo "== deny";   cargo deny check   # licences, advisories, sources (deny.toml); needs cargo-deny
 # The public API against the last published version's: a break fails until the workspace version is
 # bumped to allow it. Hidden items (`#[doc(hidden)]`) aren't checked. Needs cargo-semver-checks.

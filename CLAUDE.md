@@ -19,8 +19,9 @@ before writing code.
   turbofan` and its `scripts/check.sh`.
 - Planned work is in GitHub issues (`gh issue list`), each with its size (S, M or L) in the body
   and `research` or `needs-linux` where they apply; a commit that does one closes it ("Closes #12").
-- `scripts/check.sh` (fmt, clippy `-D warnings`, tests, rustdoc, `cargo deny`, `cargo semver-checks`
-  against the last published version) before calling work done. A change that breaks the public API
+- `scripts/check.sh` (fmt, clippy `-D warnings`, tests, rustdoc, no 0.x dependency's type in the
+  public API (`scripts/public-deps.py`), `cargo deny`, `cargo semver-checks` against the last
+  published version) before calling work done. A change that breaks the public API
   bumps the workspace version as it must (0.x: the minor) in the same commit, or the semver check
   fails.
   `cargo bench -p turbofan --bench cluster` for throughput and latency (`--features tls`
