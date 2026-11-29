@@ -2,7 +2,7 @@
 # Model-checks Raft's own rules with TLC (crates/turbofan/tla/Raft.tla): every interleaving of a
 # small cluster, where the simulation samples. Needs Java 11 or later; fetches TLC's jar, of a
 # pinned version and checksum, into target/tla/ the first time.
-#   scripts/tla.sh                  # every model
+#   scripts/tla.sh                  # the ones that finish: doubt, membersThree
 #   scripts/tla.sh doubt            # one: crates/turbofan/tla/MC<Name>.cfg
 #   scripts/tla.sh doubtTwoTrace    # a scripted run, MC<Name>.tla: under a second
 # Each takes hours (its .cfg says how long), so check.sh doesn't run them: run them after
@@ -24,7 +24,7 @@ if [[ ! -f $jar ]]; then
     mv "$jar.part" "$jar"
 fi
 models=("$@")
-[[ ${#models[@]} -gt 0 ]] || models=(doubt)
+[[ ${#models[@]} -gt 0 ]] || models=(doubt membersThree)
 for model in "${models[@]}"; do
     name="$(tr '[:lower:]' '[:upper:]' <<<"${model:0:1}")${model:1}"
     config=crates/turbofan/tla/MC$name.cfg

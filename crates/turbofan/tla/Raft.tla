@@ -7,8 +7,8 @@
 (* Doubt (`election.rs`): a node whose log lost a torn tail on restart      *)
 (* doubts until it appends an entry of a term after the one it restarted    *)
 (* in; its votes say so, and an election needs a vote more than a majority  *)
-(* for each voter in doubt, the candidate's own included, but never more    *)
-(* than every voter.                                                        *)
+(* for each voter in doubt, the candidate's own included; from three        *)
+(* voters never more than every voter, and below three none at all.         *)
 (*                                                                          *)
 (* Members (`membership.rs`): single-server changes through the log, each   *)
 (* taking effect as it's appended and undone if it's truncated; learners,   *)
@@ -97,11 +97,14 @@ MayStand(i) ==
         demoted == at > commitIndex[i] /\ i \in ConfigAt(i, log[i], at - 1).voters
     IN Members(c) # {} /\ (i \notin c.learners \/ demoted)
 
-\* `won`: a majority, and one more for each voter in doubt, but at most every voter.
+\* `won`: a majority, and one more for each voter in doubt; but from three voters, at most every
+\* voter. Below three, one in doubt elects no one: the voter its torn tail added, or the one it
+\* removed, may be the only other to hold what was committed.
 Won(i) ==
     LET c == Config(i)
-        needed == Min({Quorum(c) + Cardinality(doubted[i]), Cardinality(c.voters)})
-    IN Cardinality(votes[i]) >= needed
+        need == Quorum(c) + Cardinality(doubted[i])
+        voters == Cardinality(c.voters)
+    IN Cardinality(votes[i]) >= IF voters >= 3 \/ doubted[i] = {} THEN Min({need, voters}) ELSE need
 
 \* `can_change`: one change at a time, each committed, and an entry of this term committed.
 CanChange(i) ==
