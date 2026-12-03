@@ -217,6 +217,11 @@ with their own session's. Its messages are SBE, with a schema of its own and a c
 from it by `turbofan-sbe`. Its `client` takes orders typed a line at a time, and prints the events
 as they come.
 
+`examples/lock.rs` is a lock service: named locks held on a lease that runs out on a timer
+unless the holder renews it, a queue of sessions waiting for each, and a fencing token with each
+grant, so that what a lock guards can refuse a holder whose lease ran out while it stalled. A
+session's locks are given up when it closes, and the next in each queue is told it holds it.
+
 ## How it's layered
 
 The core is sans-IO: it takes inputs (messages, the time, notice that a write is durable) and

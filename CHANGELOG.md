@@ -4,6 +4,14 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
+## Unreleased
+
+### Added
+
+- `examples/lock.rs`: a lock service, as Chubby is: named locks held on a lease, renewed by
+  asking again, queued for in turn, given up when the session closes, each grant with a fencing
+  token higher than any before it. Its `client` takes requests typed a line at a time.
+
 ## 0.14.2 (2026-11-28)
 
 ### Added

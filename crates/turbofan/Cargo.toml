@@ -63,3 +63,7 @@ test = true
 [[example]]
 name = "matching"
 test = true
+
+[[example]]
+name = "lock"
+test = true
