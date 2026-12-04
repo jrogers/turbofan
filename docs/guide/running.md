@@ -228,6 +228,13 @@ or `driver::Config::tls`, a `tls::NodeTls::new` of the same four files. Then:
 - **Clients** check the node's certificate against the CA they're given, and present none: they
   say who they are by their credentials, as without TLS.
 
+The key exchange is post-quantum: the hybrid X25519MLKEM768 first, so that traffic recorded
+today can't be read once there's a quantum computer to break X25519, then X25519 and the NIST
+curves, for a client or peer without it (an older node's, during an upgrade, among them). The
+certificates' signatures aren't: ECDSA or RSA, as they're issued. The crypto is AWS-LC's
+(rustls on aws-lc-rs), which builds with a C compiler, and cmake as well on a target it has no
+pregenerated bindings for.
+
 A certificate is checked against the address dialled, so a node's must name, as subject
 alternative names, every host it's reached at: its peer, client and admin addresses'.
 

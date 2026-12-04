@@ -12,6 +12,15 @@ a patch version (0.1.1) doesn't.
   asking again, queued for in turn, given up when the session closes, each grant with a fencing
   token higher than any before it. Its `client` takes requests typed a line at a time.
 
+### Changed
+
+- TLS (`tls`) is on aws-lc-rs, not ring, which rustls 0.23.48 deprecates for having no
+  post-quantum key exchange: a node's and a client's key exchange is now the hybrid
+  X25519MLKEM768 first, X25519 and the NIST curves after, for an older node or client, so a
+  cluster upgrades a node at a time as before. Building with `tls` now needs a C compiler (and
+  cmake on a target AWS-LC has no pregenerated bindings for). The throughput and latency over
+  TLS are unchanged (an M3, and c6id on AWS).
+
 ## 0.14.2 (2026-11-28)
 
 ### Added

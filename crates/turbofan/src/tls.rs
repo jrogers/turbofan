@@ -449,7 +449,8 @@ async fn begins_tls(stream: &TcpStream) -> io::Result<bool> {
     }
 }
 
-/// TLS, by rustls on ring.
+/// TLS, by rustls on aws-lc-rs: its key exchange post-quantum first, the hybrid X25519MLKEM768,
+/// falling back to X25519 and the NIST curves for a peer without it.
 #[cfg(feature = "tls")]
 mod rustls_impl {
     use std::fmt;
@@ -459,7 +460,7 @@ mod rustls_impl {
 
     use tokio::net::TcpStream;
     use tokio_rustls::rustls::client::verify_server_name;
-    use tokio_rustls::rustls::crypto::{CryptoProvider, ring};
+    use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
     use tokio_rustls::rustls::pki_types::pem::PemObject;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
     use tokio_rustls::rustls::server::{ParsedCertificate, WebPkiClientVerifier};
@@ -540,7 +541,7 @@ mod rustls_impl {
     }
 
     fn provider() -> Arc<CryptoProvider> {
-        Arc::new(ring::default_provider())
+        Arc::new(aws_lc_rs::default_provider())
     }
 
     fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
@@ -570,6 +571,50 @@ mod rustls_impl {
             roots.add(cert).map_err(invalid)?;
         }
         Ok(roots)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_rustls::rustls::NamedGroup;
+        use tokio_rustls::rustls::pki_types::ServerName;
+
+        use super::super::NodeTls;
+
+        /// Two nodes agree on a post-quantum key exchange, the hybrid X25519MLKEM768: what's
+        /// recorded of their traffic now can't be read later by a quantum computer.
+        #[tokio::test]
+        async fn the_key_exchange_is_post_quantum() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = |name: &str| dir.path().join(name);
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+            std::fs::write(file("ca.pem"), ca.pem()).unwrap();
+            let key = KeyPair::generate().unwrap();
+            std::fs::write(file("node.key"), key.serialize_pem()).unwrap();
+            let cert = CertificateParams::new(["node.test".to_owned()]).unwrap().signed_by(&key, &ca).unwrap();
+            std::fs::write(file("node.pem"), cert.pem()).unwrap();
+
+            let tls = NodeTls::new(file("node.pem"), file("node.key"), file("ca.pem"), file("ca.pem"));
+            let (_, clients) = super::acceptors(&tls).unwrap().0.unwrap();
+            let connector = super::connector(&file("ca.pem"), None).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let dialled = tokio::spawn(async move {
+                let stream = TcpStream::connect(addr).await.unwrap();
+                connector.connect(ServerName::try_from("node.test").unwrap(), stream).await.unwrap()
+            });
+            let accepted = clients.accept(listener.accept().await.unwrap().0).await.unwrap();
+            let dialled = dialled.await.unwrap();
+            for group in [
+                accepted.get_ref().1.negotiated_key_exchange_group(),
+                dialled.get_ref().1.negotiated_key_exchange_group(),
+            ] {
+                assert_eq!(group.map(|g| g.name()), Some(NamedGroup::X25519MLKEM768));
+            }
+        }
     }
 }
 

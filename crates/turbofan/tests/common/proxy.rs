@@ -242,7 +242,7 @@ impl Tls {
         use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use tokio_rustls::rustls::server::WebPkiClientVerifier;
         use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig, crypto};
-        let provider = Arc::new(crypto::ring::default_provider());
+        let provider = Arc::new(crypto::aws_lc_rs::default_provider());
         let certs = |path| CertificateDer::pem_file_iter(path).unwrap().map(Result::unwrap).collect::<Vec<_>>();
         let key = || PrivateKeyDer::from_pem_file(&tls.key).unwrap();
         let mut roots = RootCertStore::empty();
