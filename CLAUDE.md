@@ -1,6 +1,6 @@
 # Working on Turbofan
 
-Turbofan: a Raft-replicated state machine framework in Rust, and an OMS built on it.
+Turbofan: a Raft-replicated state machine framework in Rust.
 The house style is [docs/STYLE.md](docs/STYLE.md) (Tiger Style, adapted from Turbojet's): read it
 before writing code.
 
@@ -14,9 +14,8 @@ before writing code.
   generated code, and only as `docs/WIRE.md` allows: old and new nodes run side
   by side. A generator change: `SBE_REGENERATE=1 cargo test -p turbofan-sbe` rewrites its
   checked-in test codecs.
-- Services live in repositories of their own, depending on it by git (or crates.io): the OMS (an order book) is
-  at `../oms`. A framework change can break one: check it there with `cargo update -p
-  turbofan` and its `scripts/check.sh`.
+- Services live in repositories of their own, depending on it by git (or crates.io). A framework
+  change can break one: check it there with `cargo update -p turbofan` and its `scripts/check.sh`.
 - Planned work is in GitHub issues (`gh issue list`), each with its size (S, M or L) in the body
   and `research` or `needs-linux` where they apply; a commit that does one closes it ("Closes #12").
 - `scripts/check.sh` (fmt, clippy `-D warnings`, tests, rustdoc, no 0.x dependency's type in the
