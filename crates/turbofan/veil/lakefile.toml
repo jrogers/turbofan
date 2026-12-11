@@ -1,5 +1,5 @@
 name = "raft"
-defaultTargets = ["Raft"]
+defaultTargets = ["Raft", "Elections"]
 
 [[require]]
 name = "veil"
@@ -8,3 +8,6 @@ rev = "6f3645f79e4d75dcaea6d68c8878e6c19a7b9da4"
 
 [[lean_lib]]
 name = "Raft"
+
+[[lean_lib]]
+name = "Elections"
