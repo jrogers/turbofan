@@ -61,6 +61,15 @@ relation acked (S : server) (T : term) (I : index)
 relation committed (T : term) (I : index)
 -- The configuration after the first `I` entries of the leader of `T`'s log.
 function cfgAt (T : term) (I : index) : config
+-- The leader of `T` committed up to `I` with a quorum of `C`.
+relation cmtIn (T : term) (I : index) (C : config)
+-- Each change's configuration: made by the leader of `bT C` at `bI C`, from `par C`, allowed by
+-- its commit up to `wN C` (with `par C`).
+relation born (C : config)
+function par (C : config) : config
+function bT (C : config) : term
+function bI (C : config) : index
+function wN (C : config) : index
 
 #gen_state
 
@@ -76,8 +85,14 @@ ghost relation holds (S : server) (I : index) (E : term) :=
 ghost relation reqHas (C : server) (T : term) (I : index) (E : term) :=
   itot.le I (reqLen C T) ∧ entry (reqSrc C T) I E
 -- Index `I` of `T`'s log can never be committed: a quorum moved past `T` without acking it.
+-- The configuration the leader of `T` has now.
+ghost relation cur (T : term) (C : config) := cfgAt T (leaderLen T) = C
+-- Index `I` of `T`'s log can never be committed: a quorum moved past `T` without acking it, of
+-- the configuration `T`'s leader has, or of the one before if it changed since `I`.
 ghost relation dead (T : term) (I : index) :=
-  ∃ Q, ∀ S, member S Q → (¬ tot.le (currentTerm S) T ∧ ¬ acked S T I)
+  ∃ Q, (qcfg Q (cfgAt T (leaderLen T)) ∨
+      (qcfg Q (par (cfgAt T (leaderLen T))) ∧ itot.le I (bI (cfgAt T (leaderLen T))))) ∧
+    ∀ S, member S Q → (¬ tot.le (currentTerm S) T ∧ ¬ acked S T I)
 
 after_init {
   currentTerm S := zeroT
@@ -94,6 +109,12 @@ after_init {
   acked S T I := false
   committed T I := false
   cfgAt T I := c0
+  cmtIn T I C := false
+  born C := false
+  par C := c0
+  bT C := zeroT
+  bI C := zeroI
+  wN C := zeroI
 }
 
 -- StartElection(i): a later term, its own vote in it, and its log in its RequestVote.
@@ -178,7 +199,12 @@ action ChangeMembers (i : server) (j : index) (c : config) {
   require adj (cfgAt t (len i)) c
   -- Each change a configuration of its own (a version), so the one it has now is the last change's.
   require ∀ T I, cfgAt T I ≠ c
-  require ∃ N, committed t N ∧ cfgAt t N = cfgAt t (len i)
+  let n :| cmtIn t n (cfgAt t (len i)) ∧ cfgAt t n = cfgAt t (len i)
+  born c := true
+  par c := cfgAt t (len i)
+  bT c := t
+  bI c := j
+  wN c := n
   entry t j t := true
   cfgAt t j := c
   leaderLen t := j
@@ -210,6 +236,7 @@ action Commit (i : server) (q : quorum) (n : index) {
   require qcfg q (cfgAt (currentTerm i) (len i))
   require ∀ S, member S q → acked S (currentTerm i) n
   committed (currentTerm i) n := true
+  cmtIn (currentTerm i) n (cfgAt (currentTerm i) (len i)) := true
 }
 
 -- LeaderCompleteness: a leader of a later term has every committed entry.
@@ -222,7 +249,8 @@ invariant [vote_once] voted S T C1 ∧ voted S T C2 → C1 = C2
 invariant [msg_voted] voteMsg S C T → voted S T C
 invariant [msg_requested] voteMsg S C T → voteMsg C C T
 invariant [msg_term] voteMsg S C T → tot.le T (currentTerm S)
-invariant [elected_by_quorum] elected L T → ∃ Q, ∀ S, member S Q → voteMsg S L T
+invariant [elected_by_quorum] elected L T →
+  ∃ Q, qcfg Q (cfgAt (reqSrc L T) (reqLen L T)) ∧ ∀ S, member S Q → voteMsg S L T
 invariant [elected_stood] elected L T → voteMsg L L T
 invariant [term_past_zero] voteMsg S C T → T ≠ zeroT
 
@@ -255,7 +283,24 @@ invariant [req_before] voteMsg C C T → tot.le (reqLast C T) T ∧ reqLast C T 
 -- Acks and commits.
 invariant [acked_index] acked S T I → I ≠ zeroI ∧ itot.le I (leaderLen T) ∧ tot.le T (currentTerm S)
 invariant [acked_elected] acked S T I → ∃ L, elected L T
-invariant [committed_acked] committed T N → entry T N T ∧ ∃ Q, ∀ S, member S Q → acked S T N
+invariant [leader_acked] isLeader S ∧ I ≠ zeroI ∧ itot.le I (len S) → acked S (currentTerm S) I
+invariant [acked_prefix] acked S T N ∧ I ≠ zeroI ∧ itot.le I N → acked S T I
+invariant [committed_in] committed T N → ∃ C, cmtIn T N C
+invariant [cmt_acked] cmtIn T N C →
+  committed T N ∧ entry T N T ∧ ∃ Q, qcfg Q C ∧ ∀ S, member S Q → acked S T N
+
+-- Configurations.
+invariant [cfg_zero] cfgAt T zeroI = c0 ∧ ¬ born c0
+invariant [cfg_matching] entry T I E ∧ itot.le J I → cfgAt T J = cfgAt E J
+invariant [cfg_born] cfgAt T I ≠ c0 → born (cfgAt T I)
+invariant [born_at] born C →
+  cfgAt (bT C) (bI C) = C ∧ entry (bT C) (bI C) (bT C) ∧ adj (par C) C ∧
+  cmtIn (bT C) (wN C) (par C) ∧ cfgAt (bT C) (wN C) = par C ∧
+  itot.le (wN C) (bI C) ∧ wN C ≠ bI C
+-- In a leader's log, a configuration from its `Members` entry on.
+invariant [cfg_from] (∃ L, elected L T) ∧ itot.le I (leaderLen T) ∧ cfgAt T I ≠ c0 →
+  itot.le (bI (cfgAt T I)) I ∧ entry T (bI (cfgAt T I)) (bT (cfgAt T I)) ∧
+  ∀ J, itot.le (bI (cfgAt T I)) J ∧ itot.le J I → cfgAt T J = cfgAt T I
 
 -- Why: an entry acked in its term is still held, unless it can never be committed; so is it in
 -- the log of a candidate that node then voted for, and in the log of each later leader.
@@ -266,7 +311,11 @@ invariant [leader_had] elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧ entry T I T
 
 #gen_spec
 
--- The proof is to come: the invariants are `Logs.lean`'s, which fail here (`#check_invariants`).
+-- Parked (#46): these invariants don't yet hold (`#check_invariants`). Still to prove: a stale
+-- leader is `dead` by a quorum of a configuration near its own, and a log missing a committed
+-- entry misses one committed under a configuration near its own. Both, and so `ElectionSafety`,
+-- need leader completeness across changes: there is no smaller step. TLC's `MCMembersThree`
+-- covers changes of members meanwhile.
 
 
 -- Not vacuous: an entry can be committed (by a leader its own quorum, if quorums may be one node).
