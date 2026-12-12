@@ -2,8 +2,8 @@ import Turbofan.Funs
 
 /-!
 Proofs about `raft/`'s pure decisions, as Aeneas translates them from the Rust (`Funs.lean`,
-`translate.sh`): `won` is `Raft.tla`'s `Won`, and `quorum_highest` its `AdvanceCommit`'s highest
-index a quorum holds. Neither panics, for any input `won_spec` allows. A Rust overflow, index out
+`translate.sh`): `won` is `Raft.tla`'s `Won`, `quorum_highest` its `AdvanceCommit`'s highest
+index a quorum holds, and `counted` that rule's guard. Neither panics, for any input `won_spec` allows. A Rust overflow, index out
 of bounds or failed `?` would be a `fail` here, which a spec (`⦃ ⦄`) rules out.
 
 `quorum_highest` takes any iterator; it's proved over a list's (`listIter`), the values the
@@ -242,5 +242,33 @@ theorem quorum_highest_spec (vs : List U64) (quorum : Usize) :
   dsimp only [listIter]
   rw [bind_ok]
   apply fill_spec <;> simp
+
+/-- The commit guard (`counted`), for any `term_at` that answers: `candidate` if it's past `commit`
+and of `term`, else `commit`. So the commit never goes back, and moves only to an entry of `term`
+(`AdvanceCommit`'s `log[i][n].term = currentTerm[i]`). It never panics. -/
+theorem counted_spec {F : Type} (inst : core.ops.function.FnOnce F U64 (Option U64)) (f : F)
+    (termAt : U64 → Option U64) (hf : ∀ i, inst.call_once f i = ok (termAt i))
+    (commit candidate term : U64) :
+    raft.replication.counted inst commit candidate term f ⦃ c =>
+      c = (if commit.val < candidate.val ∧ termAt candidate = some term then candidate else commit) ∧
+      commit.val ≤ c.val ∧ (c ≠ commit → termAt c = some term) ⦄ := by
+  unfold raft.replication.counted
+  split
+  · rw [hf, bind_ok]
+    have hlt : commit.val < candidate.val := by scalar_tac
+    cases ht : termAt candidate with
+    | none =>
+      rw [bind_ok, if_neg Bool.false_ne_true, WP.spec_ok]
+      simp
+    | some t =>
+      dsimp only
+      split
+      · rw [bind_ok, if_pos rfl, WP.spec_ok]
+        refine ⟨by simp_all, by scalar_tac, fun _ => by simp_all⟩
+      · rw [bind_ok, if_neg Bool.false_ne_true, WP.spec_ok]
+        simp_all
+  · rw [WP.spec_ok]
+    refine ⟨?_, le_refl _, fun h => absurd rfl h⟩
+    rw [if_neg (by scalar_tac)]
 
 end turbofan

@@ -299,9 +299,9 @@ impl Raft {
         let peers = self.peers.iter().filter(|p| self.is_voter(p.id)).map(|p| p.matched);
         let mine = self.is_voter(self.config.id).then_some(self.durable);
         let Some(candidate) = quorum_highest(peers.chain(mine), self.quorum()) else { return };
-        // Only an entry of this term commits by counting; earlier ones commit beneath it.
-        if candidate > self.commit && self.term_at(candidate) == Some(self.meta.term) {
-            self.commit = candidate;
+        let commit = counted(self.commit, candidate, self.meta.term, |index| self.term_at(index));
+        if commit != self.commit {
+            self.commit = commit;
             while let Some(&(index, at, len)) = self.proposed_at.front().filter(|&&(index, ..)| index <= candidate) {
                 self.proposed_at.pop_front();
                 self.uncommitted_bytes -= len;
@@ -384,4 +384,11 @@ impl Raft {
     pub(super) fn last_term(&self) -> u64 {
         self.term_at(self.last_index()).expect("the last entry is in the log or the snapshot")
     }
+}
+
+/// The commit, `commit` before, once a quorum holds up to `candidate`: that, if it's past `commit`
+/// and of `term` (`term_at`, asked only then). Only an entry of this term commits by counting;
+/// earlier ones commit beneath it. Pure, but for `term_at`, for `aeneas/` to prove.
+fn counted(commit: u64, candidate: u64, term: u64, term_at: impl FnOnce(u64) -> Option<u64>) -> u64 {
+    if candidate > commit && matches!(term_at(candidate), Some(t) if t == term) { candidate } else { commit }
 }

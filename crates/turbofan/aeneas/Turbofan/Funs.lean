@@ -187,4 +187,27 @@ def raft.quorum_highest
     coreitertraitscollectIntoIteratorT0U64Clause0_IntoIterInst iter quorum all
     0#usize
 
+/-- [turbofan::raft::replication::counted]:
+    Source: 'crates/turbofan/src/raft/replication.rs', lines 392:0-394:1 -/
+def raft.replication.counted
+  {T0 : Type _} (coreopsfunctionFnOnceT0TupleU64OptionU64Inst :
+  core.ops.function.FnOnce T0 Std.U64 (Option Std.U64)) (commit : Std.U64)
+  (candidate : Std.U64) (term : Std.U64) (term_at : T0) :
+  Result Std.U64
+  := do
+  if candidate > commit
+  then
+    let o ←
+      coreopsfunctionFnOnceT0TupleU64OptionU64Inst.call_once term_at candidate
+    let b ←
+      match o with
+      | none => ok false
+      | some t => if t = term
+                  then ok true
+                  else ok false
+    if b
+    then ok candidate
+    else ok commit
+  else ok commit
+
 end turbofan
