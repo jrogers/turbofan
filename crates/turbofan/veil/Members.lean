@@ -1,0 +1,291 @@
+module
+
+public import Veil
+
+/-!
+`Logs.lean` without torn crashes, with changes of members (#46): leader completeness through
+single-server changes.
+
+A configuration matters here only through its quorums: majorities of its voters. Learners'
+votes and acks never count, so they need no modelling; that one may stand is allowed (more than
+the code). Two configurations a change apart (`adj`: a voter added or removed, or a role
+changed) have intersecting quorums, as does each with itself. The configuration in effect after
+the first `I` entries of `T`'s leader's log is `cfgAt T I`: `c0`, the initial members', until a
+`Members` entry. A node's configuration is its log's, at its length, in effect as appended.
+`ChangeMembers` is a change once the leader has committed an entry of its term with the
+configuration it has now (so the last change committed, too).
+-/
+
+veil module Members
+
+set_option veil.smt.trust false
+
+type server
+type term
+type index
+type quorum
+type config
+instantiate tot : TotalOrder term
+instantiate itot : TotalOrder index
+
+immutable relation member (S : server) (Q : quorum)
+-- `Q` is a quorum of `C`; `C2` is a change from `C1`.
+immutable relation qcfg (Q : quorum) (C : config)
+immutable relation adj (C1 : config) (C2 : config)
+immutable individual c0 : config
+-- Term 0, and index 0: before any entry.
+immutable individual zeroT : term
+immutable individual zeroI : index
+
+function currentTerm (S : server) : term
+relation voted (S : server) (T : term) (C : server)
+relation voteMsg (S : server) (C : server) (T : term)
+relation elected (L : server) (T : term)
+relation isCand (S : server)
+relation isLeader (S : server)
+
+-- The log of the leader of `T`, as it has grown: index `I` holds an entry of term `E`.
+relation entry (T : term) (I : index) (E : term)
+function leaderLen (T : term) : index
+-- A node's log: the first `len` entries of `entry (src S)`; `lastTerm`, its last one's term.
+function src (S : server) : term
+function len (S : server) : index
+function lastTerm (S : server) : term
+-- A candidate's log when it stood in `T`, as its RequestVote says (`lastTerm`, `lastIndex`).
+function reqSrc (C : server) (T : term) : term
+function reqLen (C : server) (T : term) : index
+function reqLast (C : server) (T : term) : term
+-- `S` has acked the leader of `T`'s log up to `I`.
+relation acked (S : server) (T : term) (I : index)
+-- The leader of `T` committed its log up to `I`.
+relation committed (T : term) (I : index)
+-- The configuration after the first `I` entries of the leader of `T`'s log.
+function cfgAt (T : term) (I : index) : config
+
+#gen_state
+
+assumption [quorum_intersection] ∀ (Q1 Q2 : quorum) (C1 C2 : config),
+  qcfg Q1 C1 ∧ qcfg Q2 C2 ∧ (C1 = C2 ∨ adj C1 C2 ∨ adj C2 C1) → ∃ S, member S Q1 ∧ member S Q2
+assumption [zeroT_least] ∀ (T : term), tot.le zeroT T
+assumption [zeroI_least] ∀ (I : index), itot.le zeroI I
+
+-- `S`'s log holds an entry of term `E` at `I`.
+ghost relation holds (S : server) (I : index) (E : term) :=
+  itot.le I (len S) ∧ entry (src S) I E
+-- So did `C`'s log when it stood in `T`.
+ghost relation reqHas (C : server) (T : term) (I : index) (E : term) :=
+  itot.le I (reqLen C T) ∧ entry (reqSrc C T) I E
+-- Index `I` of `T`'s log can never be committed: a quorum moved past `T` without acking it.
+ghost relation dead (T : term) (I : index) :=
+  ∃ Q, ∀ S, member S Q → (¬ tot.le (currentTerm S) T ∧ ¬ acked S T I)
+
+after_init {
+  currentTerm S := zeroT
+  voted S T C := false
+  voteMsg S C T := false
+  elected L T := false
+  isCand S := false
+  isLeader S := false
+  entry T I E := false
+  leaderLen T := zeroI
+  src S := zeroT
+  len S := zeroI
+  lastTerm S := zeroT
+  acked S T I := false
+  committed T I := false
+  cfgAt T I := c0
+}
+
+-- StartElection(i): a later term, its own vote in it, and its log in its RequestVote.
+action StartElection (i : server) (t : term) {
+  require tot.le (currentTerm i) t ∧ t ≠ currentTerm i
+  require ∀ C, voted i t C → C = i
+  currentTerm i := t
+  voted i t i := true
+  voteMsg i i t := true
+  isCand i := true
+  isLeader i := false
+  reqSrc i t := src i
+  reqLen i t := len i
+  reqLast i t := lastTerm i
+}
+
+-- A later term met in a message (`StepDownTo`).
+action TakeTerm (i : server) (t : term) {
+  require tot.le (currentTerm i) t ∧ t ≠ currentTerm i
+  currentTerm i := t
+  isCand i := false
+  isLeader i := false
+}
+
+-- A crash that keeps the log, check-quorum, or any other reason to stop leading or standing.
+action StepDown (i : server) {
+  isCand i := false
+  isLeader i := false
+}
+
+-- HandleRequestVote(i, m, rest), when it grants: to a candidate whose log is up to date.
+action GrantVote (i : server) (c : server) (t : term) {
+  require voteMsg c c t
+  require tot.le (currentTerm i) t
+  require ∀ C, voted i t C → C = c
+  require (tot.le (lastTerm i) (reqLast c t) ∧ lastTerm i ≠ reqLast c t) ∨
+    (lastTerm i = reqLast c t ∧ itot.le (len i) (reqLen c t))
+  if t ≠ currentTerm i then
+    isCand i := false
+    isLeader i := false
+  currentTerm i := t
+  voted i t c := true
+  voteMsg i c t := true
+}
+
+-- BecomeLeader(i), with a quorum's votes; its log becomes the log of its term's leader.
+action BecomeLeader (i : server) (q : quorum) {
+  require isCand i
+  require qcfg q (cfgAt (src i) (len i))
+  require ∀ S, member S q → voteMsg S i (currentTerm i)
+  let t := currentTerm i
+  elected i t := true
+  isCand i := false
+  isLeader i := true
+  entry t I E := decide $ itot.le I (len i) ∧ entry (src i) I E
+  leaderLen t := len i
+  cfgAt t I := cfgAt (src i) I
+  acked i t I := decide $ I ≠ zeroI ∧ itot.le I (len i)
+  src i := t
+}
+
+-- ClientRequest(i): an entry of its term, at the next index.
+action ClientRequest (i : server) (j : index) {
+  require isLeader i
+  require itot.le (len i) j ∧ len i ≠ j
+  require ∀ K, itot.le (len i) K ∧ len i ≠ K → itot.le j K
+  let t := currentTerm i
+  entry t j t := true
+  cfgAt t j := cfgAt t (len i)
+  leaderLen t := j
+  len i := j
+  lastTerm i := t
+  acked i t j := true
+}
+
+-- ChangeMembers(i): a `Members` entry, a change from what it has, in effect as appended.
+action ChangeMembers (i : server) (j : index) (c : config) {
+  require isLeader i
+  require itot.le (len i) j ∧ len i ≠ j
+  require ∀ K, itot.le (len i) K ∧ len i ≠ K → itot.le j K
+  let t := currentTerm i
+  require adj (cfgAt t (len i)) c
+  -- Each change a configuration of its own (a version), so the one it has now is the last change's.
+  require ∀ T I, cfgAt T I ≠ c
+  require ∃ N, committed t N ∧ cfgAt t N = cfgAt t (len i)
+  entry t j t := true
+  cfgAt t j := c
+  leaderLen t := j
+  len i := j
+  lastTerm i := t
+  acked i t j := true
+}
+
+-- HandleAppendEntries(i, m, rest) when it accepts, from the leader of `t`, up to `m`.
+action Accept (i : server) (t : term) (m : index) {
+  require ∃ L, elected L t
+  require tot.le (currentTerm i) t
+  require m ≠ zeroI ∧ itot.le m (leaderLen t)
+  let e :| entry t m e
+  if ¬ (itot.le m (len i) ∧ entry (src i) m e) then
+    src i := t
+    len i := m
+    lastTerm i := e
+  currentTerm i := t
+  isCand i := false
+  isLeader i := false
+  acked i t I := decide $ acked i t I ∨ (I ≠ zeroI ∧ itot.le I m)
+}
+
+-- AdvanceCommit(i): an entry of its term that a quorum acked.
+action Commit (i : server) (q : quorum) (n : index) {
+  require isLeader i
+  require entry (currentTerm i) n (currentTerm i)
+  require qcfg q (cfgAt (currentTerm i) (len i))
+  require ∀ S, member S q → acked S (currentTerm i) n
+  committed (currentTerm i) n := true
+}
+
+-- LeaderCompleteness: a leader of a later term has every committed entry.
+safety [LeaderCompleteness]
+  committed T N ∧ elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧ itot.le J N ∧ entry T J E → entry T2 J E
+
+-- Elections.
+invariant [ElectionSafety] elected L1 T ∧ elected L2 T → L1 = L2
+invariant [vote_once] voted S T C1 ∧ voted S T C2 → C1 = C2
+invariant [msg_voted] voteMsg S C T → voted S T C
+invariant [msg_requested] voteMsg S C T → voteMsg C C T
+invariant [msg_term] voteMsg S C T → tot.le T (currentTerm S)
+invariant [elected_by_quorum] elected L T → ∃ Q, ∀ S, member S Q → voteMsg S L T
+invariant [elected_stood] elected L T → voteMsg L L T
+invariant [term_past_zero] voteMsg S C T → T ≠ zeroT
+
+-- Roles.
+invariant [cand_req] isCand S →
+  voteMsg S S (currentTerm S) ∧ src S = reqSrc S (currentTerm S) ∧
+  len S = reqLen S (currentTerm S) ∧ lastTerm S = reqLast S (currentTerm S)
+invariant [cand_not_elected] isCand S → ¬ elected S (currentTerm S)
+invariant [leader_log] isLeader S →
+  elected S (currentTerm S) ∧ src S = currentTerm S ∧ len S = leaderLen (currentTerm S)
+
+-- Leaders' logs.
+invariant [entry_elected] entry T I E → ∃ L, elected L T
+invariant [entry_index] entry T I E → I ≠ zeroI ∧ itot.le I (leaderLen T)
+invariant [entry_term] entry T I E → tot.le E T ∧ E ≠ zeroT
+invariant [entry_fun] entry T I E1 ∧ entry T I E2 → E1 = E2
+invariant [entry_sorted] entry T I E1 ∧ entry T J E2 ∧ itot.le I J → tot.le E1 E2
+invariant [entry_full] elected L T ∧ I ≠ zeroI ∧ itot.le I (leaderLen T) → ∃ E, entry T I E
+invariant [entry_origin] entry T I E → entry E I E
+invariant [entry_matching] entry T I E ∧ itot.le J I → (entry T J X ↔ entry E J X)
+
+-- Nodes' logs, and candidates' as they stood.
+invariant [log_last] len S ≠ zeroI → entry (src S) (len S) (lastTerm S)
+invariant [log_empty] len S = zeroI → lastTerm S = zeroT
+invariant [log_src] tot.le (src S) (currentTerm S)
+invariant [req_last] voteMsg C C T ∧ reqLen C T ≠ zeroI → entry (reqSrc C T) (reqLen C T) (reqLast C T)
+invariant [req_empty] voteMsg C C T ∧ reqLen C T = zeroI → reqLast C T = zeroT
+invariant [req_before] voteMsg C C T → tot.le (reqLast C T) T ∧ reqLast C T ≠ T
+
+-- Acks and commits.
+invariant [acked_index] acked S T I → I ≠ zeroI ∧ itot.le I (leaderLen T) ∧ tot.le T (currentTerm S)
+invariant [acked_elected] acked S T I → ∃ L, elected L T
+invariant [committed_acked] committed T N → entry T N T ∧ ∃ Q, ∀ S, member S Q → acked S T N
+
+-- Why: an entry acked in its term is still held, unless it can never be committed; so is it in
+-- the log of a candidate that node then voted for, and in the log of each later leader.
+invariant [acked_held] acked S T I ∧ entry T I T → holds S I T ∨ dead T I
+invariant [vote_had] voteMsg S C T2 ∧ acked S T I ∧ entry T I T ∧ tot.le T T2 ∧ T ≠ T2 →
+  reqHas C T2 I T ∨ dead T I
+invariant [leader_had] elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧ entry T I T → entry T2 I T ∨ dead T I
+
+#gen_spec
+
+-- The proof is to come: the invariants are `Logs.lean`'s, which fail here (`#check_invariants`).
+
+
+-- Not vacuous: an entry can be committed (by a leader its own quorum, if quorums may be one node).
+sat trace { }
+sat trace {
+  StartElection
+  BecomeLeader
+  ClientRequest
+  Commit
+  assert (∃ t n, committed t n)
+}
+sat trace {
+  StartElection
+  BecomeLeader
+  ClientRequest
+  Commit
+  ChangeMembers
+  Commit
+  assert (∃ t n, committed t n ∧ cfgAt t n ≠ c0)
+}
+
+end Members
