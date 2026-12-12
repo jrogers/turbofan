@@ -11,7 +11,7 @@ keywords = ["raft", "replication", "consensus", "state-machine", "distributed"]
 categories = ["network-programming", "database-implementations", "asynchronous"]
 # The fuzz targets build only with cargo fuzz, outside the workspace; the TLA+ model is checked
 # with scripts/tla.sh.
-exclude = ["fuzz", "tla"]
+exclude = ["aeneas", "fuzz", "tla", "veil"]
 
 # Document every feature on docs.rs, so the TLS configuration appears.
 [package.metadata.docs.rs]

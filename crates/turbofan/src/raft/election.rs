@@ -169,18 +169,11 @@ impl Raft {
 
     /// A majority of the voters.
     pub(super) fn quorum(&self) -> usize {
-        self.voters() / 2 + 1
+        quorum(self.voters())
     }
 
-    /// The votes win the election: a majority, and one more for each voter in doubt. Or from
-    /// three voters, every member's: one that holds what a doubter dropped is among them, even a
-    /// change of members it dropped (committed with two of the voters it added one to, if three).
-    /// Not below: two voters, and one doubts, the voter its dropped tail added may be the only
-    /// other to hold what was committed, and neither of them is asked (a nightly simulation's
-    /// seed 445203634240196).
     pub(super) fn won(&self) -> bool {
-        let (need, voters) = (self.quorum() + self.doubted, self.voters());
-        self.votes.len() >= if voters >= 3 || self.doubted == 0 { need.min(voters) } else { need }
+        won(self.votes.len(), self.voters(), self.doubted)
     }
 
     /// The log, as of an entry or snapshot of `term`, has everything this node could have
@@ -206,4 +199,20 @@ impl Raft {
         let timeout = nanos(self.config.election_timeout);
         self.election_at = now + timeout + self.rng % timeout;
     }
+}
+
+/// A majority of `voters`. Pure, like [`won`], for `aeneas/` to prove.
+pub(super) fn quorum(voters: usize) -> usize {
+    voters / 2 + 1
+}
+
+/// `votes` of `voters`, `doubted` of them in doubt, win an election: a majority, and one more for
+/// each voter in doubt. Or from three voters, every member's: one that holds what a doubter
+/// dropped is among them, even a change of members it dropped (committed with two of the voters
+/// it added one to, if three). Not below: two voters, and one doubts, the voter its dropped tail
+/// added may be the only other to hold what was committed, and neither of them is asked (a
+/// nightly simulation's seed 445203634240196).
+pub(super) fn won(votes: usize, voters: usize, doubted: usize) -> bool {
+    let need = quorum(voters) + doubted;
+    votes >= if voters >= 3 || doubted == 0 { need.min(voters) } else { need }
 }

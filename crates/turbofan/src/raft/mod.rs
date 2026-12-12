@@ -413,11 +413,33 @@ fn quorum_highest(values: impl IntoIterator<Item = u64>, quorum: usize) -> Optio
     let mut all = [0; MAX_MEMBERS];
     let mut len = 0;
     for value in values {
-        *all.get_mut(len)? = value;
+        if len == MAX_MEMBERS {
+            return None;
+        }
+        all[len] = value;
         len += 1;
     }
-    let nth = quorum.checked_sub(1).filter(|&nth| nth < len)?;
-    Some(*all[..len].select_nth_unstable_by(nth, |a, b| b.cmp(a)).1)
+    if quorum == 0 {
+        return None;
+    }
+    // By counting, as `Raft.tla`'s `AdvanceCommit` reads, for `aeneas/` to prove: as fast as
+    // `select_nth_unstable_by` at seven values.
+    let mut best = None;
+    let mut i = 0;
+    while i < len {
+        let (value, mut reach, mut j) = (all[i], 0, 0);
+        while j < len {
+            if all[j] >= value {
+                reach += 1;
+            }
+            j += 1;
+        }
+        if reach >= quorum && !matches!(best, Some(b) if b >= value) {
+            best = Some(value);
+        }
+        i += 1;
+    }
+    best
 }
 
 #[derive(Debug)]
