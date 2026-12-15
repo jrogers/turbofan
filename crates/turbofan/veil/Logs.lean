@@ -3,7 +3,8 @@ module
 public import Veil
 
 /-!
-`Elections.lean` with logs (#46): leader completeness, through torn crashes and the doubt rule.
+`Elections.lean` with logs (#46): leader completeness, and so state machine safety (no index
+committed with two entries), through torn crashes and the doubt rule.
 
 A node's log is always a prefix of the log some leader had (log matching), so it is kept as that
 leader's term, `src`, and a length; the log a leader of `T` has had, which only grows, is
@@ -290,6 +291,10 @@ action Commit (i : server) (q : quorum) (n : index) {
 -- LeaderCompleteness: a leader of a later term has every committed entry.
 safety [LeaderCompleteness]
   committed T N ∧ elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧ itot.le J N ∧ entry T J E → entry T2 J E
+-- StateMachineSafety: no index is committed with two entries.
+safety [StateMachineSafety]
+  committed T1 N1 ∧ committed T2 N2 ∧ itot.le J N1 ∧ itot.le J N2 ∧ entry T1 J E1 ∧ entry T2 J E2 →
+  E1 = E2
 
 -- Elections.
 invariant [ElectionSafety] elected L1 T ∧ elected L2 T → L1 = L2
@@ -297,10 +302,9 @@ invariant [vote_once] voted S T C1 ∧ voted S T C2 → C1 = C2
 invariant [voted_in] voted S T C → votedIn S T
 invariant [msg_voted] voteMsg S C T → voted S T C
 invariant [msg_requested] voteMsg S C T → voteMsg C C T
-invariant [msg_term] voteMsg S C T → tot.le T (currentTerm S)
+invariant [msg_term] voteMsg S C T → tot.le T (currentTerm S) ∧ T ≠ zeroT
 invariant [elected_by_quorum] elected L T → ∃ Q, ∀ S, member S Q → voteMsg S L T
 invariant [elected_stood] elected L T → voteMsg L L T
-invariant [term_past_zero] voteMsg S C T → T ≠ zeroT
 
 -- Roles.
 invariant [doubt_vote] doubtVote S C T → voteMsg S C T
