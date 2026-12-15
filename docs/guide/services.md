@@ -332,8 +332,9 @@ assert_eq!(answers, [Event::Message(b"1".to_vec()), Event::Message(b"2".to_vec()
 operator would. `Cluster::service` is a node's service, to check every node applied the same
 state, and `peek_events` what a client has been told without taking it, for `run_until` to wait
 on. `testing::Builder` sets the seed, the latencies and the nodes' configuration (snapshot
-often, say, to test `restore`). It doesn't model damaged disks, changes of members or upgrades;
-its API may change before 1.0. The edges that reach a cluster over the network, with
+often, say, to test `restore`). `add_member`, `remove_member` and `set_role` change its members;
+`upgrade` restarts a node on a new version of the service, and `activate` switches the cluster to
+it. It doesn't model damaged disks. The edges that reach a cluster over the network, with
 `ClusterClient`, are still tested against nodes over TCP: `tests/cluster.rs` does that for an
 echo service.
 

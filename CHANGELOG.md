@@ -4,6 +4,18 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
+## Unreleased
+
+### Changed
+
+- What semver covers, for 1.0 (#28): the API the docs show, with the `tls` and `testing` features;
+  `testing`'s in-memory cluster no longer "may change before 1.0". Not the core and its storage
+  (`raft`, `node`, `log`, `meta`, `pipeline`, `snapshot`, `codec`, `wire`): public for the
+  simulation, the fuzz targets and the benchmark, and hidden from the docs, they may change in any
+  release. What a service needs of them is re-exported at the crate's root, and that's covered.
+  A driver of the sans-IO core of its own drives what may change; changes to these modules are no
+  longer listed as breaking.
+
 ## 0.14.3 (2026-12-04)
 
 ### Added

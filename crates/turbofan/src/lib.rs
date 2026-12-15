@@ -9,6 +9,11 @@
 //!
 //! The [`guide`] goes from a first service to running a cluster in production:
 //! clients, members, operations, upgrades and performance.
+//!
+//! Semver covers what these docs show, with the `tls` and `testing` features. The core and its
+//! storage (`raft`, `node`, `log`, `meta`, `pipeline`, `snapshot`, `codec` and `wire`) are public
+//! for the simulation, the fuzz targets and the benchmark, but hidden here and not covered: they
+//! may change in any release. What a service needs of them is re-exported at the root.
 #![warn(clippy::unwrap_used)]
 // Conversions go through `From`, `TryFrom` or `widen`, never `as`: the cast lints miss
 // `usize as u64`, which is lossless only on targets where usize fits.
