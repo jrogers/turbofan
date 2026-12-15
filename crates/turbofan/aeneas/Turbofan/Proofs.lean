@@ -271,4 +271,19 @@ theorem counted_spec {F : Type} (inst : core.ops.function.FnOnce F U64 (Option U
     refine ⟨?_, le_refl _, fun h => absurd rfl h⟩
     rw [if_neg (by scalar_tac)]
 
+/-- What `Won` (`won_spec`) means for `veil/Logs.lean`: with `doubted` among `votes` and those
+among the `voters` (as `Raft.tla` keeps them), winning takes a majority of votes not in doubt
+(`BecomeLeader`'s quorum), or every voter's (`BecomeLeaderByAll`). -/
+theorem won_doubt_rule {α : Type} [DecidableEq α] (voters votes doubted : Finset α)
+    (hv : votes ⊆ voters) (hd : doubted ⊆ votes)
+    (h : votes.card ≥ (let need := voters.card / 2 + 1 + doubted.card
+      if voters.card ≥ 3 ∨ doubted.card = 0 then min need voters.card else need)) :
+    (votes \ doubted).card ≥ voters.card / 2 + 1 ∨ votes = voters := by
+  rw [Finset.card_sdiff_of_subset hd]
+  have hle : votes.card ≤ voters.card := Finset.card_le_card hv
+  by_cases hall : votes.card ≥ voters.card
+  · exact Or.inr (Finset.eq_of_subset_of_card_le hv hall)
+  · left
+    split_ifs at h <;> simp only [ge_iff_le] at h <;> omega
+
 end turbofan
