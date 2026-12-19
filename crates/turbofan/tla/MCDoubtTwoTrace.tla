@@ -23,7 +23,7 @@ Deliver(t, f, to) ==
 Last == 26
 
 Step ==
-    CASE pc = 1  -> StartElection(s1)                    \* term 1
+    CASE pc = 1  -> StartElection(s1, FALSE)                    \* term 1
       [] pc = 2  -> Deliver("RequestVote", s1, s2)
       [] pc = 3  -> Deliver("RequestVote", s1, s3)
       [] pc = 4  -> Deliver("RequestVote", s1, s4)        \* s4 into term 1
@@ -41,7 +41,7 @@ Step ==
       [] pc = 16 -> AdvanceCommit(s1)                     \* on s1, s2 and s3
       [] pc = 17 -> TornCrash(s2)                         \* s1 still holds it
       [] pc = 18 -> TornCrash(s3)
-      [] pc = 19 -> StartElection(s4)                    \* term 2
+      [] pc = 19 -> StartElection(s4, FALSE)                    \* term 2
       [] pc = 20 -> Deliver("RequestVote", s4, s2)
       [] pc = 21 -> Deliver("RequestVote", s4, s3)
       [] pc = 22 -> Deliver("RequestVote", s4, s5)

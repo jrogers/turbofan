@@ -31,8 +31,20 @@
 (* in doubt: only while every committed entry is still held by some node    *)
 (* (else no rule could bring it back, and the doubt rule promises nothing). *)
 (*                                                                          *)
+(* Reads (`reads.rs`), when `Reads` allows them: a read waits at a leader   *)
+(* for a quorum of voters to echo a round started after it came in, and an  *)
+(* entry of the leader's term to commit, then is answered at its commit     *)
+(* index. A lease answers at once: a voter that hears a leader refuses any  *)
+(* candidate it wasn't handed over to (stickiness), and the lease a round   *)
+(* earns ends before any of the voters that acked it stops refusing. Time   *)
+(* is left out, and that order stands for the clocks: a voter forgets the   *)
+(* leaders it heard (`Expire`) only once no lease rests on it, which is     *)
+(* what `reads.rs` asks of the clocks' rates. A transfer gives the lease up *)
+(* for the term, and a change of members until a round after it. Every      *)
+(* voter is from 0.9.0 or later: an older one confirms no read.             *)
+(*                                                                          *)
 (* Left out: sessions, services, snapshots, the log window, versions,       *)
-(* reads, stopping and promotion.                                           *)
+(* stopping and promotion.                                                  *)
 (*                                                                          *)
 (* Promotion (`Raft::promote`) and restore (`driver::restore`) give up      *)
 (* safety on purpose, with the cluster lost: each starts a new cluster, of  *)
@@ -58,7 +70,10 @@ CONSTANTS
     MaxCrashes,
     MaxTorn,
     MaxChanges,
-    Nil
+    Nil,
+    \* [max: reads, rounds: a leader's in a term, leases: BOOLEAN, transfers]; none,
+    \* `NoReads` (MCRaft.tla), adds no state.
+    Reads
 
 ASSUME Initial \subseteq Server /\ Initial # {}
 
@@ -75,11 +90,30 @@ VARIABLES
     elected,     \* <<term, leader>>
     committed,   \* [index, term, at]: an entry a leader committed in term `at`
     truncatedCommitted,
-    crashes, torn, changes
+    crashes, torn, changes,
+    \* Reads.
+    round,       \* a leader's latest round, from 1 in its term
+    readRound,   \* a leader's: the latest round each voter echoed
+    leaseRound,  \* likewise, from those that promise to refuse other candidates
+    leaseFrom,   \* a leader's first round that may earn a lease (Beyond: none)
+    lease,       \* a leader's lease: the voters it rests on, while it holds one; else {}
+    sticky,      \* a voter refusing candidates it wasn't handed over to
+    heard,       \* the rounds <<leader, term, round>> a voter heard since it last wasn't sticky
+    handovers,   \* <<term, target>>: a transfer's target may stand, handed over to, from term
+    pending,     \* reads waiting at a leader
+    answered,    \* reads answered
+    readCount, transfers
 
-vars == <<currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex, nextIndex,
-          doubt, doubtSince, msgs, elected, committed, truncatedCommitted,
-          crashes, torn, changes>>
+readVars == <<round, readRound, leaseRound, leaseFrom, lease, sticky, heard, handovers, pending,
+              answered, readCount, transfers>>
+\* What a leader's reads are, a term at a time.
+leaderReadVars == <<round, readRound, leaseRound, leaseFrom, lease>>
+
+raftVars == <<currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex, nextIndex,
+              doubt, doubtSince, msgs, elected, committed, truncatedCommitted,
+              crashes, torn, changes>>
+
+vars == <<raftVars, readVars>>
 
 -----------------------------------------------------------------------------
 Max(S) == CHOOSE x \in S : \A y \in S : y <= x
@@ -154,6 +188,19 @@ StepDownTo(i, term) ==
     /\ votes' = [votes EXCEPT ![i] = {}]
     /\ doubted' = [doubted EXCEPT ![i] = {}]
 
+\* Past any round: `lease_from` once a transfer has begun, when none earns a lease.
+Beyond == Reads.rounds + 1
+
+\* `confirmed_round`: the latest round a quorum of the voters has echoed (`echoed`), this leader
+\* among them if it votes.
+QuorumRound(i, echoed) ==
+    LET c == Config(i)
+        got(v) == IF v = i THEN round[i] ELSE echoed[v]
+    IN Max({r \in 0..round[i] : Cardinality({v \in c.voters : got(v) >= r}) >= Quorum(c)})
+
+\* What a read must reflect: every write completed (committed) and every read answered before it.
+Floor == Max({e.index : e \in committed} \cup {a.index : a \in answered} \cup {0})
+
 -----------------------------------------------------------------------------
 Init ==
     /\ currentTerm = [i \in Server |-> 0]
@@ -174,11 +221,27 @@ Init ==
     /\ crashes = 0
     /\ torn = 0
     /\ changes = 0
+    /\ round = [i \in Server |-> 0]
+    /\ readRound = [i \in Server |-> [j \in Server |-> 0]]
+    /\ leaseRound = [i \in Server |-> [j \in Server |-> 0]]
+    /\ leaseFrom = [i \in Server |-> 0]
+    /\ lease = [i \in Server |-> {}]
+    \* `leader_seen_at` starts at the node's start: as if it had heard a leader.
+    /\ sticky = [i \in Server |-> Reads.leases]
+    /\ heard = [i \in Server |-> {}]
+    /\ handovers = {}
+    /\ pending = {}
+    /\ answered = {}
+    /\ readCount = 0
+    /\ transfers = 0
 
-\* `become_candidate`: its own vote counts if it's a voter, in doubt if it doubts.
-StartElection(i) ==
+\* `become_candidate`: its own vote counts if it's a voter, in doubt if it doubts. With
+\* `handover`, its leader's transfer's target (`TimeoutNow`); else only once it has stopped
+\* refusing candidates, an election timeout after it last heard a leader (`reset_election`).
+StartElection(i, handover) ==
     /\ role[i] \in {"Follower", "Candidate"}
     /\ MayStand(i)
+    /\ IF handover THEN <<currentTerm[i], i>> \in handovers ELSE ~sticky[i]
     /\ currentTerm[i] < MaxTerm
     /\ LET t == currentTerm[i] + 1
            own == IF i \in Config(i).voters THEN {i} ELSE {}
@@ -188,32 +251,42 @@ StartElection(i) ==
           /\ votes' = [votes EXCEPT ![i] = own]
           /\ doubted' = [doubted EXCEPT ![i] = IF doubt[i] THEN own ELSE {}]
           /\ msgs' = msgs \cup
-                {[type |-> "RequestVote", term |-> t, from |-> i, to |-> j,
+                {[type |-> "RequestVote", term |-> t, from |-> i, to |-> j, handover |-> handover,
                   lastTerm |-> LastTerm(log[i]), lastIndex |-> Len(log[i])] : j \in Server \ {i}}
     /\ UNCHANGED <<log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, elected, committed,
-                   truncatedCommitted, crashes, torn, changes>>
+                   truncatedCommitted, crashes, torn, changes, readVars>>
 
-\* `on_request_vote`: one that knows nothing doesn't vote; the vote says whether it doubts.
+\* `on_request_vote`'s vote: one that knows nothing doesn't vote; the vote says whether it doubts.
+Vote(i, m, rest) ==
+    LET newer == m.term > currentTerm[i]
+        term == IF newer THEN m.term ELSE currentTerm[i]
+        vote == IF newer THEN Nil ELSE votedFor[i]
+        knows == Members(Config(i)) # {} \/ Len(log[i]) > 0
+        upToDate == \/ m.lastTerm > LastTerm(log[i])
+                    \/ m.lastTerm = LastTerm(log[i]) /\ m.lastIndex >= Len(log[i])
+        grant == m.term = term /\ vote \in {Nil, m.from} /\ upToDate /\ knows
+    IN /\ currentTerm' = [currentTerm EXCEPT ![i] = term]
+       /\ votedFor' = [votedFor EXCEPT ![i] = IF grant THEN m.from ELSE vote]
+       /\ IF newer
+          THEN /\ role' = [role EXCEPT ![i] = "Follower"]
+               /\ votes' = [votes EXCEPT ![i] = {}]
+               /\ doubted' = [doubted EXCEPT ![i] = {}]
+          ELSE UNCHANGED <<role, votes, doubted>>
+       /\ Reply(rest, [type |-> "Vote", term |-> term, granted |-> grant, doubt |-> doubt[i],
+                       from |-> i, to |-> m.from])
+
+\* `on_request_vote`: one that has heard a leader, and doesn't lead, refuses a candidate that
+\* wasn't handed over to, its term not taken. A leader votes as ever: standing down, it no
+\* longer answers from its lease.
 HandleRequestVote(i, m, rest) ==
     /\ m.type = "RequestVote" /\ m.to = i
-    /\ LET newer == m.term > currentTerm[i]
-           term == IF newer THEN m.term ELSE currentTerm[i]
-           vote == IF newer THEN Nil ELSE votedFor[i]
-           knows == Members(Config(i)) # {} \/ Len(log[i]) > 0
-           upToDate == \/ m.lastTerm > LastTerm(log[i])
-                       \/ m.lastTerm = LastTerm(log[i]) /\ m.lastIndex >= Len(log[i])
-           grant == m.term = term /\ vote \in {Nil, m.from} /\ upToDate /\ knows
-       IN /\ currentTerm' = [currentTerm EXCEPT ![i] = term]
-          /\ votedFor' = [votedFor EXCEPT ![i] = IF grant THEN m.from ELSE vote]
-          /\ IF newer
-             THEN /\ role' = [role EXCEPT ![i] = "Follower"]
-                  /\ votes' = [votes EXCEPT ![i] = {}]
-                  /\ doubted' = [doubted EXCEPT ![i] = {}]
-             ELSE UNCHANGED <<role, votes, doubted>>
-          /\ Reply(rest, [type |-> "Vote", term |-> term, granted |-> grant, doubt |-> doubt[i],
-                          from |-> i, to |-> m.from])
+    /\ IF sticky[i] /\ role[i] # "Leader" /\ ~m.handover
+       THEN /\ Reply(rest, [type |-> "Vote", term |-> currentTerm[i], granted |-> FALSE,
+                            doubt |-> doubt[i], from |-> i, to |-> m.from])
+            /\ UNCHANGED <<currentTerm, votedFor, role, votes, doubted>>
+       ELSE Vote(i, m, rest)
     /\ UNCHANGED <<log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, elected, committed,
-                   truncatedCommitted, crashes, torn, changes>>
+                   truncatedCommitted, crashes, torn, changes, readVars>>
 
 \* `on_vote`: a voter's vote, counted once, and as in doubt if it said so.
 HandleVote(i, m, rest) ==
@@ -227,8 +300,9 @@ HandleVote(i, m, rest) ==
             /\ UNCHANGED <<currentTerm, votedFor, role>>
     /\ msgs' = rest
     /\ UNCHANGED <<log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, elected, committed,
-                   truncatedCommitted, crashes, torn, changes>>
+                   truncatedCommitted, crashes, torn, changes, readVars>>
 
+\* Its reads begin again, with the term (`Reads::default`).
 BecomeLeader(i) ==
     /\ role[i] = "Candidate"
     /\ Won(i)
@@ -236,15 +310,21 @@ BecomeLeader(i) ==
     /\ matchIndex' = [matchIndex EXCEPT ![i] = [j \in Server |-> 0]]
     /\ nextIndex' = [nextIndex EXCEPT ![i] = [j \in Server |-> Len(log[i]) + 1]]
     /\ elected' = elected \cup {<<currentTerm[i], i>>}
+    /\ round' = [round EXCEPT ![i] = 0]
+    /\ readRound' = [readRound EXCEPT ![i] = [j \in Server |-> 0]]
+    /\ leaseRound' = [leaseRound EXCEPT ![i] = [j \in Server |-> 0]]
+    /\ leaseFrom' = [leaseFrom EXCEPT ![i] = 0]
+    /\ lease' = [lease EXCEPT ![i] = {}]
     /\ UNCHANGED <<currentTerm, votedFor, log, commitIndex, votes, doubted, doubt, doubtSince,
-                   msgs, committed, truncatedCommitted, crashes, torn, changes>>
+                   msgs, committed, truncatedCommitted, crashes, torn, changes,
+                   sticky, heard, handovers, pending, answered, readCount, transfers>>
 
 \* Check-quorum, a leader that removed itself, or any other reason.
 StepDown(i) ==
     /\ role[i] = "Leader"
     /\ StepDownTo(i, currentTerm[i])
     /\ UNCHANGED <<log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, msgs, elected, committed,
-                   truncatedCommitted, crashes, torn, changes>>
+                   truncatedCommitted, crashes, torn, changes, readVars>>
 
 \* The leader appends `entry`, which ends its doubt if its term is later (`trust`).
 AppendOwn(i, entry) ==
@@ -256,8 +336,10 @@ ClientRequest(i) ==
     /\ Len(log[i]) < MaxLog
     /\ AppendOwn(i, [term |-> currentTerm[i], isConfig |-> FALSE, config |-> NoMembers])
     /\ UNCHANGED <<currentTerm, votedFor, role, commitIndex, votes, doubted, matchIndex, nextIndex,
-                   doubtSince, msgs, elected, committed, truncatedCommitted, crashes, torn, changes>>
+                   doubtSince, msgs, elected, committed, truncatedCommitted, crashes, torn, changes,
+                   readVars>>
 
+\* `peers_changed`: the lease is given up till a round started after the change earns one.
 ChangeMembers(i) ==
     /\ role[i] = "Leader"
     /\ CanChange(i)
@@ -266,25 +348,30 @@ ChangeMembers(i) ==
     /\ \E c \in NextConfigs(Config(i)) :
           AppendOwn(i, [term |-> currentTerm[i], isConfig |-> TRUE, config |-> c])
     /\ changes' = changes + 1
+    /\ lease' = [lease EXCEPT ![i] = {}]
+    /\ leaseFrom' = [leaseFrom EXCEPT ![i] = IF @ = Beyond THEN @ ELSE round[i] + 1]
     /\ UNCHANGED <<currentTerm, votedFor, role, commitIndex, votes, doubted, matchIndex, nextIndex,
-                   doubtSince, msgs, elected, committed, truncatedCommitted, crashes, torn>>
+                   doubtSince, msgs, elected, committed, truncatedCommitted, crashes, torn,
+                   round, readRound, leaseRound, sticky, heard, handovers, pending, answered, readCount, transfers>>
 
 \* `send_append`: to a member, its log from where it sends it that member, to its end; none, a
-\* heartbeat, once the member has it all.
+\* heartbeat, once the member has it all. Each carries the leader's latest round.
 AppendEntries(i, j) ==
     /\ role[i] = "Leader"
     /\ j \in Members(Config(i)) \ {i}
     /\ LET next == Min({nextIndex[i][j], Len(log[i]) + 1})
        IN Send([type |-> "AppendEntries", term |-> currentTerm[i], from |-> i, to |-> j,
                 prevIndex |-> next - 1, prevTerm |-> TermAt(log[i], next - 1),
-                entries |-> SubSeq(log[i], next, Len(log[i])), commit |-> commitIndex[i]])
+                entries |-> SubSeq(log[i], next, Len(log[i])), commit |-> commitIndex[i],
+                round |-> round[i]])
     /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex,
                    nextIndex, doubt, doubtSince, elected, committed, truncatedCommitted, crashes,
-                   torn, changes>>
+                   torn, changes, readVars>>
 
+\* `ack`: echoing the append's round, and promising to refuse other candidates (`leaseWindow`).
 Ack(i, m, rest, term, success, index) ==
     Reply(rest, [type |-> "AppendAck", term |-> term, success |-> success, index |-> index,
-                 from |-> i, to |-> m.from])
+                 from |-> i, to |-> m.from, round |-> m.round, lease |-> Reads.leases])
 
 \* `on_append_entries` and `accept_records`: where the records are new, a conflicting suffix
 \* truncated first; an appended record of a later term ends a doubt; and not the commit, nor
@@ -305,13 +392,19 @@ Accept(i, m, rest) ==
        /\ commitIndex' = [commitIndex EXCEPT ![i] = Max({@, Min({m.commit, matched})})]
        /\ Ack(i, m, rest, m.term, TRUE, matched)
 
+\* A leader of its term heard (`leader_seen_at`): it refuses other candidates till it `Expire`s.
+Hear(i, m) ==
+    /\ sticky' = [sticky EXCEPT ![i] = Reads.leases]
+    /\ heard' = [heard EXCEPT ![i] = IF sticky'[i] THEN @ \cup {<<m.from, m.term, m.round>>} ELSE @]
+
 HandleAppendEntries(i, m, rest) ==
     /\ m.type = "AppendEntries" /\ m.to = i
     /\ IF m.term < currentTerm[i]
        THEN /\ Ack(i, m, rest, currentTerm[i], FALSE, Len(log[i]) + 1)
             /\ UNCHANGED <<currentTerm, votedFor, role, votes, doubted, log, commitIndex,
-                           doubt, truncatedCommitted>>
-       ELSE /\ IF m.term > currentTerm[i] \/ role[i] # "Follower"
+                           doubt, truncatedCommitted, sticky, heard>>
+       ELSE /\ Hear(i, m)
+            /\ IF m.term > currentTerm[i] \/ role[i] # "Follower"
                THEN StepDownTo(i, m.term)
                ELSE UNCHANGED <<currentTerm, votedFor, role, votes, doubted>>
             /\ IF m.prevIndex > Len(log[i])
@@ -322,16 +415,18 @@ HandleAppendEntries(i, m, rest) ==
                            Max({FirstOfTerm(log[i], m.prevIndex), commitIndex[i] + 1}))
                     /\ UNCHANGED <<log, commitIndex, doubt, truncatedCommitted>>
                ELSE Accept(i, m, rest)
-    /\ UNCHANGED <<matchIndex, nextIndex, doubtSince, elected, committed, crashes, torn, changes>>
+    /\ UNCHANGED <<matchIndex, nextIndex, doubtSince, elected, committed, crashes, torn, changes,
+                   leaderReadVars, handovers, pending, answered, readCount, transfers>>
 
 \* `on_append_ack`: a refusal from no further than it had matched lowers it (the follower lost
 \* entries it acked), and sends from where the follower said. One left unreceived stands for one
-\* the code ignores.
+\* the code ignores. Its round counts, no further than the rounds started, towards confirming
+\* reads, and towards a lease if it promised to refuse other candidates.
 HandleAppendAck(i, m, rest) ==
     /\ m.type = "AppendAck" /\ m.to = i
     /\ IF m.term > currentTerm[i]
        THEN /\ StepDownTo(i, m.term)
-            /\ UNCHANGED <<matchIndex, nextIndex>>
+            /\ UNCHANGED <<matchIndex, nextIndex, readRound, leaseRound>>
        ELSE /\ m.term = currentTerm[i] /\ role[i] = "Leader"
             /\ LET was == matchIndex[i][m.from]
                    now == IF m.success THEN Max({was, Min({m.index, Len(log[i])})})
@@ -340,10 +435,14 @@ HandleAppendAck(i, m, rest) ==
                            ELSE Max({now + 1, Min({m.index, Len(log[i]) + 1})})
                IN /\ matchIndex' = [matchIndex EXCEPT ![i][m.from] = now]
                   /\ nextIndex' = [nextIndex EXCEPT ![i][m.from] = next]
+            /\ LET r == Min({m.round, round[i]})
+               IN /\ readRound' = [readRound EXCEPT ![i][m.from] = Max({@, r})]
+                  /\ leaseRound' = [leaseRound EXCEPT ![i][m.from] = IF m.lease THEN Max({@, r}) ELSE @]
             /\ UNCHANGED <<currentTerm, votedFor, role, votes, doubted>>
     /\ msgs' = rest
     /\ UNCHANGED <<log, commitIndex, doubt, doubtSince, elected, committed,
-                   truncatedCommitted, crashes, torn, changes>>
+                   truncatedCommitted, crashes, torn, changes,
+                   round, leaseFrom, lease, sticky, heard, handovers, pending, answered, readCount, transfers>>
 
 \* `advance_commit`: the voters' matched, its own log if it's one; only an entry of this term.
 AdvanceCommit(i) ==
@@ -358,10 +457,12 @@ AdvanceCommit(i) ==
           /\ committed' = committed \cup
                 {[index |-> k, term |-> log[i][k].term, at |-> currentTerm[i]] : k \in 1..n}
     /\ UNCHANGED <<currentTerm, votedFor, role, log, votes, doubted, matchIndex, nextIndex, doubt,
-                   doubtSince, msgs, elected, truncatedCommitted, crashes, torn, changes>>
+                   doubtSince, msgs, elected, truncatedCommitted, crashes, torn, changes, readVars>>
 
 \* Restarted: the term, vote and log kept, the rest lost; still in doubt if it was, since now.
+\* As if it had heard a leader (`leader_seen_at` starts at the start): still refusing, if it was.
 Restart(i) ==
+    /\ sticky' = [sticky EXCEPT ![i] = Reads.leases]
     /\ role' = [role EXCEPT ![i] = "Follower"]
     /\ votes' = [votes EXCEPT ![i] = {}]
     /\ doubted' = [doubted EXCEPT ![i] = {}]
@@ -375,7 +476,8 @@ Crash(i) ==
     /\ Restart(i)
     /\ doubtSince' = [doubtSince EXCEPT ![i] = IF doubt[i] THEN currentTerm[i] ELSE @]
     /\ UNCHANGED <<currentTerm, votedFor, log, doubt, msgs, elected, committed,
-                   truncatedCommitted, torn, changes>>
+                   truncatedCommitted, torn, changes,
+                   leaderReadVars, heard, handovers, pending, answered, readCount, transfers>>
 
 \* Some node still holds every committed entry, with `i`'s log as `l`.
 Held(i, l) ==
@@ -394,20 +496,105 @@ TornCrash(i) ==
     /\ doubt' = [doubt EXCEPT ![i] = TRUE]
     /\ doubtSince' = [doubtSince EXCEPT ![i] = currentTerm[i]]
     /\ UNCHANGED <<currentTerm, votedFor, msgs, elected, committed, truncatedCommitted,
-                   crashes, changes>>
+                   crashes, changes,
+                   leaderReadVars, heard, handovers, pending, answered, readCount, transfers>>
 
 \* A message lost.
 Drop(m) ==
     /\ msgs' = msgs \ {m}
     /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex, nextIndex,
-                   doubt, doubtSince, elected, committed, truncatedCommitted, crashes, torn, changes>>
+                   doubt, doubtSince, elected, committed, truncatedCommitted, crashes, torn, changes,
+                   readVars>>
+
+\* `read_index`: a read comes in at a leader, for the next round to confirm.
+ReadArrive(i) ==
+    /\ role[i] = "Leader"
+    /\ readCount < Reads.max
+    /\ readCount' = readCount + 1
+    /\ pending' = pending \cup {[id |-> readCount, leader |-> i, term |-> currentTerm[i],
+                                 need |-> round[i] + 1, floor |-> Floor]}
+    /\ UNCHANGED <<raftVars, leaderReadVars, sticky, heard, handovers, answered, transfers>>
+
+\* `start_read_round`: none in flight, for reads waiting or, with a lease, with a heartbeat. The
+\* appends that carry it go after.
+StartRound(i) ==
+    /\ role[i] = "Leader"
+    /\ round[i] < Reads.rounds
+    /\ QuorumRound(i, readRound[i]) >= round[i]
+    /\ \/ Reads.leases
+       \/ \E r \in pending : r.leader = i /\ r.term = currentTerm[i] /\ r.need > round[i]
+    /\ round' = [round EXCEPT ![i] = @ + 1]
+    /\ UNCHANGED <<raftVars, readRound, leaseRound, leaseFrom, lease, sticky, heard, handovers,
+                   pending, answered, readCount, transfers>>
+
+\* `renew_lease`: its latest round, acked by a quorum of voters that promised, earns a lease,
+\* resting on them. One that has stopped refusing since it heard the round did so an election
+\* timeout after, and so after the lease's end: no lease rests on it.
+RenewLease(i) ==
+    /\ role[i] = "Leader"
+    /\ Reads.leases
+    /\ LET c == Config(i)
+           r == QuorumRound(i, leaseRound[i])
+           rests == {v \in c.voters :
+                        \/ v = i
+                        \/ leaseRound[i][v] >= r /\ <<i, currentTerm[i], r>> \in heard[v]}
+       IN /\ r > 0 /\ r = round[i] /\ r >= leaseFrom[i]
+          /\ Cardinality(rests) >= Quorum(c)
+          /\ lease' = [lease EXCEPT ![i] = rests]
+    /\ UNCHANGED <<raftVars, round, readRound, leaseRound, leaseFrom, sticky, heard, handovers,
+                   pending, answered, readCount, transfers>>
+
+\* The lease's time is up.
+LeaseEnd(i) ==
+    /\ lease[i] # {}
+    /\ lease' = [lease EXCEPT ![i] = {}]
+    /\ UNCHANGED <<raftVars, round, readRound, leaseRound, leaseFrom, sticky, heard, handovers,
+                   pending, answered, readCount, transfers>>
+
+\* An election timeout since it last heard a leader: it no longer refuses candidates. Only once
+\* every lease resting on it has ended, which is what the lease asks of the clocks.
+Expire(j) ==
+    /\ sticky[j]
+    /\ \A i \in Server : j \notin lease[i]
+    /\ sticky' = [sticky EXCEPT ![j] = FALSE]
+    /\ heard' = [heard EXCEPT ![j] = {}]
+    /\ UNCHANGED <<raftVars, leaderReadVars, handovers, pending, answered, readCount, transfers>>
+
+\* `release_reads`: once an entry of its term has committed, the reads its confirmed round
+\* confirms, or with a lease every one, answered at its commit index.
+ConfirmReads(i) ==
+    /\ role[i] = "Leader"
+    /\ commitIndex[i] > 0 /\ log[i][commitIndex[i]].term = currentTerm[i]
+    /\ LET confirmed == IF lease[i] # {} THEN Beyond ELSE QuorumRound(i, readRound[i])
+           ready == {r \in pending : r.leader = i /\ r.term = currentTerm[i] /\ r.need <= confirmed}
+       IN /\ ready # {}
+          /\ pending' = pending \ ready
+          /\ answered' = answered \cup
+                {[id |-> r.id, index |-> commitIndex[i], floor |-> r.floor] : r \in ready}
+    /\ UNCHANGED <<raftVars, leaderReadVars, sticky, heard, handovers, readCount, transfers>>
+
+\* `transfer_leadership`: its target may stand, handed over to (`TimeoutNow`, whether or not
+\* it has caught up), and the lease is given up for the term.
+Transfer(i, j) ==
+    /\ role[i] = "Leader"
+    /\ transfers < Reads.transfers
+    /\ j \in Config(i).voters \ {i}
+    /\ transfers' = transfers + 1
+    /\ handovers' = handovers \cup {<<currentTerm[i], j>>}
+    /\ lease' = [lease EXCEPT ![i] = {}]
+    /\ leaseFrom' = [leaseFrom EXCEPT ![i] = Beyond]
+    /\ UNCHANGED <<raftVars, round, readRound, leaseRound, sticky, heard, pending, answered,
+                   readCount>>
 
 Next ==
     \/ \E i \in Server :
-          \/ StartElection(i) \/ BecomeLeader(i) \/ StepDown(i)
+          \/ \E handover \in BOOLEAN : StartElection(i, handover)
+          \/ BecomeLeader(i) \/ StepDown(i)
           \/ ClientRequest(i) \/ ChangeMembers(i) \/ AdvanceCommit(i)
           \/ Crash(i) \/ TornCrash(i)
-          \/ \E j \in Server : AppendEntries(i, j)
+          \/ \E j \in Server : AppendEntries(i, j) \/ Transfer(i, j)
+          \/ ReadArrive(i) \/ StartRound(i) \/ RenewLease(i) \/ LeaseEnd(i) \/ Expire(i)
+          \/ ConfirmReads(i)
     \/ \E m \in msgs :
           \/ Drop(m)
           \/ \E again \in BOOLEAN :
@@ -443,4 +630,8 @@ NoCommittedTruncated == ~truncatedCommitted
 CommitsAreCommitted ==
     \A i \in Server : \A n \in 1..commitIndex[i] :
         n <= Len(log[i]) /\ \E e \in committed : e.index = n /\ e.term = log[i][n].term
+
+\* Reads are linearizable: each reflects every write completed, and every read answered, before
+\* it came in. (What it reflects was committed: CommitsAreCommitted.)
+ReadsLinearizable == \A a \in answered : a.index >= a.floor
 =============================================================================

@@ -11,4 +11,10 @@ Symmetry == Permutations(Server)
 InitialSymmetry == Permutations(Initial)
 
 Bounded == Cardinality(msgs) <= MaxMsgs
+
+\* Reads: none; by rounds alone; by a lease, a round's; and a lease given up by a transfer.
+NoReads == [max |-> 0, rounds |-> 0, leases |-> FALSE, transfers |-> 0]
+RoundReads == [max |-> 1, rounds |-> 2, leases |-> FALSE, transfers |-> 0]
+LeaseReads == [max |-> 1, rounds |-> 1, leases |-> TRUE, transfers |-> 0]
+TransferReads == [max |-> 1, rounds |-> 1, leases |-> TRUE, transfers |-> 1]
 =============================================================================

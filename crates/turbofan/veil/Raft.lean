@@ -19,6 +19,8 @@ Each TLA+ definition is quoted above its translation. Encoding choices:
 * `Max` and `Min` of a set of indices are computed over the list of them, where the source's
   guards keep it nonempty.
 * A quantifier over `1..N` is one over `k < N`, for `n = k + 1`.
+* Reads (#48) aren't translated: the models compared have none (`Reads <- NoReads`), where they
+  add no state.
 -/
 
 veil module Raft
