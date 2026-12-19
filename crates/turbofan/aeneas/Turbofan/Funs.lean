@@ -266,6 +266,25 @@ def raft.quorum_highest
     coreitertraitscollectIntoIteratorT0U64Clause0_IntoIterInst iter quorum all
     0#usize
 
+/-- [turbofan::raft::reads::renewed]:
+    Source: 'crates/turbofan/src/raft/reads.rs', lines 177:0-179:1 -/
+def raft.reads.renewed
+  («until» : Std.U64) (leased : Std.U64) (round : Std.U64)
+  («from» : Std.U64) (round_at : Std.U64) (lease : Std.U64) :
+  Result Std.U64
+  := do
+  if leased > 0#u64
+  then
+    if leased = round
+    then
+      if leased >= «from»
+      then
+        let i ← round_at + lease
+        ok (core.cmp.impls.OrdU64.max «until» i)
+      else ok «until»
+    else ok «until»
+  else ok «until»
+
 /-- [turbofan::raft::replication::counted]:
     Source: 'crates/turbofan/src/raft/replication.rs', lines 392:0-394:1 -/
 def raft.replication.counted

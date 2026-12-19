@@ -3,9 +3,10 @@ import Turbofan.Funs
 /-!
 Proofs about `raft/`'s pure decisions, as Aeneas translates them from the Rust (`Funs.lean`,
 `translate.sh`): `won` is `Raft.tla`'s `Won`, `quorum_highest` its `AdvanceCommit`'s highest
-index a quorum holds, `counted` that rule's guard, and `ballot` its `HandleRequestVote`. None
-panics, for any input `won_spec` allows. A Rust overflow, index out of bounds or failed `?` would
-be a `fail` here, which a spec (`⦃ ⦄`) rules out.
+index a quorum holds, `counted` that rule's guard, `ballot` its `HandleRequestVote`, and
+`renewed` a read lease's end (`reads.rs`). None panics, for any input its spec allows. A Rust
+overflow, index out of bounds or failed `?` would be a `fail` here, which a spec (`⦃ ⦄`) rules
+out.
 
 `quorum_highest` takes any iterator; it's proved over a list's (`listIter`), the values the
 callers' `filter`/`map`/`chain` yield.
@@ -311,5 +312,25 @@ theorem ballot_spec (ask : raft.election.Ask) (me : raft.election.Voter) :
   unfold raft.election.ballot
   cases vote <;> cases preVote <;> cases knows <;> cases leads <;> cases seen <;> cases handover <;>
     simp [WP.spec_ok] <;> split_ifs <;> simp_all <;> split_ifs <;> simp_all
+
+/-- The lease's renewal (`renew_lease`): it ends at the start of the round a quorum acked plus the
+lease, never later, and only from the latest round started, from one that may earn a lease on.
+It never panics while that end is a `u64` (the driver's clock is nanoseconds since 1970). -/
+theorem renewed_spec (till leased round from' roundAt lease : U64)
+    (h : roundAt.val + lease.val ≤ U64.max) :
+    raft.reads.renewed till leased round from' roundAt lease ⦃ u =>
+      u.val = if leased.val > 0 ∧ leased.val = round.val ∧ leased.val ≥ from'.val
+        then max till.val (roundAt.val + lease.val) else till.val ⦄ := by
+  unfold raft.reads.renewed
+  split_ifs <;> (try step as ⟨ i, hi ⟩) <;>
+    simp_all [WP.spec_ok, core.cmp.impls.OrdU64.max, max_def] <;> (try split_ifs) <;> scalar_tac
+
+/-- A lease given up for the term (`forfeit_lease`: `lease_from` past every round) is never
+renewed, while rounds stay short of the last `u64`. -/
+theorem renewed_forfeited (till leased round from' roundAt lease : U64) (hf : from'.val = U64.max)
+    (hr : round.val < U64.max) :
+    raft.reads.renewed till leased round from' roundAt lease ⦃ u => u = till ⦄ := by
+  unfold raft.reads.renewed
+  split_ifs <;> simp_all [WP.spec_ok] <;> scalar_tac
 
 end turbofan

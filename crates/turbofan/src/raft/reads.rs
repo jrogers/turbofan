@@ -144,10 +144,8 @@ impl Raft {
         // Leading, it votes for no one: standing down, it holds no lease.
         let mine = self.is_voter(self.config.id).then_some(self.reads.round);
         let leased = quorum_highest(peers.chain(mine), self.quorum()).unwrap_or(0);
-        // Round 0 is none: there's no round to have acked.
-        if leased > 0 && leased == self.reads.round && leased >= self.reads.lease_from {
-            self.reads.lease_until = self.reads.lease_until.max(self.reads.round_at + nanos(lease));
-        }
+        let r = &mut self.reads;
+        r.lease_until = renewed(r.lease_until, leased, r.round, r.lease_from, r.round_at, nanos(lease));
     }
 
     fn release_reads(&mut self) {
@@ -169,4 +167,13 @@ impl Raft {
         let mine = self.is_voter(self.config.id).then_some(self.reads.round);
         quorum_highest(peers.chain(mine), self.quorum()).unwrap_or(0)
     }
+}
+
+/// The lease's end, `until` before, once `leased` is the latest round a quorum of the voters has
+/// acked, promising to refuse other candidates for a lease's length: the start of that round,
+/// `round_at`, plus the `lease`, if it's the latest round started, `round`, and one that may earn
+/// a lease (`from` on). Round 0 is none: there's no round to have acked. Pure, like
+/// [`super::election::won`], for `aeneas/` to prove.
+fn renewed(until: u64, leased: u64, round: u64, from: u64, round_at: u64, lease: u64) -> u64 {
+    if leased > 0 && leased == round && leased >= from { until.max(round_at + lease) } else { until }
 }
