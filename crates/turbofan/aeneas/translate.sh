@@ -13,6 +13,7 @@ cd "$here/.."
     --start-from 'turbofan::raft::replication::counted' \
     --start-from 'turbofan::raft::election::ballot' \
     --start-from 'turbofan::raft::reads::renewed' \
+    --start-from 'turbofan::raft::replication::take' \
     --dest-file "$llbc"
 "$aeneas/bin/aeneas" -backend lean "$llbc" -dest "$here" -subdir Turbofan -split-files
 cd "$here"

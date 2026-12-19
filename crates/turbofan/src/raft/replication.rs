@@ -104,14 +104,10 @@ impl Raft {
             let (record, len) = Record::decode_trusted(&entries[at..]);
             let bytes = &entries[at..at + len];
             at += len;
-            if record.index < self.log.first {
-                continue;
-            }
-            if record.index <= self.last_index() {
-                if self.term_at(record.index) == Some(record.term) {
-                    continue;
-                }
-                self.truncate_from(record.index);
+            match take(record.index, record.term, self.log.first, self.last_index(), |i| self.term_at(i)) {
+                Take::Skip => continue,
+                Take::Replace => self.truncate_from(record.index),
+                Take::Append => {}
             }
             self.append(bytes.to_vec());
         }
@@ -391,4 +387,29 @@ impl Raft {
 /// earlier ones commit beneath it. Pure, but for `term_at`, for `aeneas/` to prove.
 fn counted(commit: u64, candidate: u64, term: u64, term_at: impl FnOnce(u64) -> Option<u64>) -> u64 {
     if candidate > commit && matches!(term_at(candidate), Some(t) if t == term) { candidate } else { commit }
+}
+
+/// What a follower does with a record of the leader's log (`accept_records`).
+#[derive(Debug, PartialEq, Eq)]
+enum Take {
+    /// It has it, or a snapshot covers it.
+    Skip,
+    /// It holds another entry there: that and what follows are truncated, and this appended.
+    Replace,
+    /// Past its log's end: appended.
+    Append,
+}
+
+/// [`Take`] for a record at `index` of `term`, the log holding `first` to `last`, and the term it
+/// holds at an index (`held`, asked only within it). Pure, but for `held`, for `aeneas/` to prove.
+fn take(index: u64, term: u64, first: u64, last: u64, held: impl FnOnce(u64) -> Option<u64>) -> Take {
+    if index < first {
+        Take::Skip
+    } else if index > last {
+        Take::Append
+    } else if matches!(held(index), Some(t) if t == term) {
+        Take::Skip
+    } else {
+        Take::Replace
+    }
 }

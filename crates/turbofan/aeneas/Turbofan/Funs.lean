@@ -286,7 +286,7 @@ def raft.reads.renewed
   else ok «until»
 
 /-- [turbofan::raft::replication::counted]:
-    Source: 'crates/turbofan/src/raft/replication.rs', lines 392:0-394:1 -/
+    Source: 'crates/turbofan/src/raft/replication.rs', lines 388:0-390:1 -/
 def raft.replication.counted
   {T0 : Type _} (coreopsfunctionFnOnceT0TupleU64OptionU64Inst :
   core.ops.function.FnOnce T0 Std.U64 (Option Std.U64)) (commit : Std.U64)
@@ -307,5 +307,31 @@ def raft.replication.counted
     then ok candidate
     else ok commit
   else ok commit
+
+/-- [turbofan::raft::replication::take]:
+    Source: 'crates/turbofan/src/raft/replication.rs', lines 405:0-415:1 -/
+def raft.replication.take
+  {T0 : Type _} (coreopsfunctionFnOnceT0TupleU64OptionU64Inst :
+  core.ops.function.FnOnce T0 Std.U64 (Option Std.U64)) (index : Std.U64)
+  (term : Std.U64) (first : Std.U64) (last : Std.U64) (held : T0) :
+  Result raft.replication.Take
+  := do
+  if index < first
+  then ok raft.replication.Take.Skip
+  else
+    if index > last
+    then ok raft.replication.Take.Append
+    else
+      let o ←
+        coreopsfunctionFnOnceT0TupleU64OptionU64Inst.call_once held index
+      let b ←
+        match o with
+        | none => ok false
+        | some t => if t = term
+                    then ok true
+                    else ok false
+      if b
+      then ok raft.replication.Take.Skip
+      else ok raft.replication.Take.Replace
 
 end turbofan

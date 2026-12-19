@@ -3,10 +3,10 @@ import Turbofan.Funs
 /-!
 Proofs about `raft/`'s pure decisions, as Aeneas translates them from the Rust (`Funs.lean`,
 `translate.sh`): `won` is `Raft.tla`'s `Won`, `quorum_highest` its `AdvanceCommit`'s highest
-index a quorum holds, `counted` that rule's guard, `ballot` its `HandleRequestVote`, and
-`renewed` a read lease's end (`reads.rs`). None panics, for any input its spec allows. A Rust
-overflow, index out of bounds or failed `?` would be a `fail` here, which a spec (`⦃ ⦄`) rules
-out.
+index a quorum holds, `counted` that rule's guard, `ballot` its `HandleRequestVote`, `take`
+its `Accept` a record at a time, and `renewed` a read lease's end (`reads.rs`). None panics,
+for any input its spec allows. A Rust overflow, index out of bounds or failed `?` would be a
+`fail` here, which a spec (`⦃ ⦄`) rules out.
 
 `quorum_highest` takes any iterator; it's proved over a list's (`listIter`), the values the
 callers' `filter`/`map`/`chain` yield.
@@ -332,5 +332,34 @@ theorem renewed_forfeited (till leased round from' roundAt lease : U64) (hf : fr
     raft.reads.renewed till leased round from' roundAt lease ⦃ u => u = till ⦄ := by
   unfold raft.reads.renewed
   split_ifs <;> simp_all [WP.spec_ok] <;> scalar_tac
+
+/-- `Raft.tla`'s `Accept`, a record at a time (`accept_records`): one before the log's first
+index (a snapshot's) or that the log holds, of the same term, is skipped; past the log's end,
+appended; and one the log holds of another term replaces the rest of the log (`newLog`'s first
+conflict). So only an entry of a conflicting term is truncated. The log's term at an index,
+`termAt`, is asked only within the log. It never panics. -/
+theorem take_spec {F : Type} (inst : core.ops.function.FnOnce F U64 (Option U64)) (f : F)
+    (termAt : U64 → Option U64) (index term first last : U64)
+    (hf : ∀ i : U64, first.val ≤ i.val → i.val ≤ last.val → inst.call_once f i = ok (termAt i)) :
+    raft.replication.take inst index term first last f ⦃ t =>
+      t = (if index.val < first.val then .Skip else if index.val > last.val then .Append
+        else if termAt index = some term then .Skip else .Replace) ∧
+      (t = .Replace → first.val ≤ index.val ∧ index.val ≤ last.val ∧ termAt index ≠ some term) ⦄ := by
+  unfold raft.replication.take
+  split
+  · have h1 : index.val < first.val := by scalar_tac
+    simp [WP.spec_ok, h1]
+  · have h1 : ¬ index.val < first.val := by scalar_tac
+    split
+    · have h2 : index.val > last.val := by scalar_tac
+      simp [WP.spec_ok, h2]
+    · have h2 : ¬ index.val > last.val := by scalar_tac
+      rw [hf index (by scalar_tac) (by scalar_tac), bind_ok]
+      cases ht : termAt index with
+      | none => simp [WP.spec_ok, h2]; scalar_tac
+      | some t =>
+        by_cases hte : t = term
+        · simp [WP.spec_ok, h2, hte]
+        · simp [WP.spec_ok, h2, hte]; scalar_tac
 
 end turbofan

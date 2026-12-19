@@ -41,4 +41,12 @@ structure raft.election.Voter where
   leads : Bool
   leader_seen : Bool
 
+/-- [turbofan::raft::replication::Take]
+    Source: 'crates/turbofan/src/raft/replication.rs', lines 394:0-401:1 -/
+@[discriminant isize]
+inductive raft.replication.Take where
+| Skip : raft.replication.Take
+| Replace : raft.replication.Take
+| Append : raft.replication.Take
+
 end turbofan
