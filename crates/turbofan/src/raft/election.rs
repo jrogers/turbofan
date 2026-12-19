@@ -4,31 +4,29 @@ use super::*;
 
 impl Raft {
     pub(super) fn on_request_vote(&mut self, from: NodeId, m: &wire::RequestVoteRef<'_>, now: u64) {
-        // A node joining with nothing (perhaps wiped, and started again under its old ID) doesn't
-        // vote: with no log, its vote could elect a removed node, standing in members the cluster
-        // has left. One with members or a log votes, even before it's among them, as Raft has a
-        // new member do; its log then turns a stale candidate down. A member being added may have
-        // the log before the entry that adds it, and so no members: its vote may be one an
-        // election needs, the voters in doubt taking every member's.
-        let knows = !self.members().is_empty() || self.last_index() > 0;
-        let up_to_date = (m.last_term(), m.last_index()) >= (self.last_term(), self.last_index()) && knows;
         let pre_vote = m.pre_vote() == 1;
-        let leader_seen = self.leader_seen_at.is_some_and(|at| at + nanos(self.config.election_timeout) > now);
-        let granted = if pre_vote {
-            let leader_alive = self.role == Role::Leader || leader_seen;
-            m.term() > self.meta.term && up_to_date && !leader_alive
-        } else if leader_seen && self.role != Role::Leader && m.handover() != Some(1) {
-            // Leader stickiness (the Raft thesis, §4.2.3): within an election timeout of hearing a
-            // leader, a candidate it didn't hand over to is refused, its term not taken. Every
-            // ack promised this ([`wire::AppendAck::lease_window`]): a read lease counts on it.
-            // A leader votes as it always has: standing down, it gives up its lease.
-            false
-        } else {
-            if m.term() > self.meta.term {
+        let ask = Ask {
+            term: m.term(),
+            last_term: m.last_term(),
+            last_index: m.last_index(),
+            pre_vote,
+            handover: m.handover() == Some(1),
+            from: from.0,
+        };
+        let me = Voter {
+            term: self.meta.term,
+            vote: self.meta.vote.map(|v| v.0),
+            last_term: self.last_term(),
+            last_index: self.last_index(),
+            knows: !self.members().is_empty() || self.last_index() > 0,
+            leads: self.role == Role::Leader,
+            leader_seen: self.leader_seen_at.is_some_and(|at| at + nanos(self.config.election_timeout) > now),
+        };
+        let (newer, granted) = ballot(&ask, &me);
+        if !pre_vote {
+            if newer {
                 self.become_follower(m.term(), now);
             }
-            let free = self.meta.vote.is_none_or(|v| v == from);
-            let granted = m.term() == self.meta.term && free && up_to_date;
             if granted && self.meta.vote.is_none() {
                 self.meta.vote = Some(from);
                 self.out.persist.push(Persist::Meta(self.meta));
@@ -36,8 +34,7 @@ impl Raft {
             if granted {
                 self.reset_election(now);
             }
-            granted
-        };
+        }
         let doubt = u8::from(self.doubt.is_some());
         let (term, granted, pre_vote) = (self.meta.term, u8::from(granted), u8::from(pre_vote));
         let vote = wire::Vote { term, granted, pre_vote, doubt, round: m.round().unwrap_or(0) };
@@ -199,6 +196,61 @@ impl Raft {
         let timeout = nanos(self.config.election_timeout);
         self.election_at = now + timeout + self.rng % timeout;
     }
+}
+
+/// A request for a vote, or a pre-vote, as [`ballot`] weighs it.
+pub(super) struct Ask {
+    pub(super) term: u64,
+    pub(super) last_term: u64,
+    pub(super) last_index: u64,
+    pub(super) pre_vote: bool,
+    /// The candidate's leader handed over to it (`TimeoutNow`).
+    pub(super) handover: bool,
+    pub(super) from: u8,
+}
+
+/// This node, as [`ballot`] weighs a request.
+pub(super) struct Voter {
+    pub(super) term: u64,
+    pub(super) vote: Option<u8>,
+    pub(super) last_term: u64,
+    pub(super) last_index: u64,
+    /// It has members or a log.
+    pub(super) knows: bool,
+    pub(super) leads: bool,
+    /// It has heard a leader within an election timeout.
+    pub(super) leader_seen: bool,
+}
+
+/// What a node does with a request for its vote: whether it takes the candidate's term, and
+/// whether it grants the vote. Pure, like [`won`], for `aeneas/` to prove.
+///
+/// A node joining with nothing (perhaps wiped, and started again under its old ID) doesn't vote:
+/// with no log, its vote could elect a removed node, standing in members the cluster has left.
+/// One with members or a log votes, even before it's among them, as Raft has a new member do; its
+/// log then turns a stale candidate down. A member being added may have the log before the entry
+/// that adds it, and so no members: its vote may be one an election needs, the voters in doubt
+/// taking every member's. A pre-vote takes no term, and is granted only if no
+/// leader is heard. Leader stickiness (the Raft thesis, §4.2.3): within an election timeout of
+/// hearing a leader, a candidate it didn't hand over to is refused, its term not taken. Every ack
+/// promised this ([`wire::AppendAck::lease_window`]): a read lease counts on it. A leader votes as
+/// it always has: standing down, it gives up its lease.
+pub(super) fn ballot(ask: &Ask, me: &Voter) -> (bool, bool) {
+    let up_to_date =
+        me.knows && (ask.last_term > me.last_term || ask.last_term == me.last_term && ask.last_index >= me.last_index);
+    if ask.pre_vote {
+        return (false, ask.term > me.term && up_to_date && !me.leads && !me.leader_seen);
+    }
+    if me.leader_seen && !me.leads && !ask.handover {
+        return (false, false);
+    }
+    let newer = ask.term > me.term;
+    // Taking a newer term, it hasn't voted in it.
+    let free = match me.vote {
+        None => true,
+        Some(v) => newer || v == ask.from,
+    };
+    (newer, ask.term >= me.term && free && up_to_date)
 }
 
 /// A majority of `voters`. Pure, like [`won`], for `aeneas/` to prove.

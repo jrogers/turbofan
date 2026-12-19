@@ -11,6 +11,7 @@ cd "$here/.."
     --start-from 'turbofan::raft::quorum_highest' \
     --start-from 'turbofan::raft::election::won' \
     --start-from 'turbofan::raft::replication::counted' \
+    --start-from 'turbofan::raft::election::ballot' \
     --dest-file "$llbc"
 "$aeneas/bin/aeneas" -backend lean "$llbc" -dest "$here" -subdir Turbofan -split-files
 cd "$here"

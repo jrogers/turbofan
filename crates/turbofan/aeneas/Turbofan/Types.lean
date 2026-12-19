@@ -20,4 +20,25 @@ set_option maxRecDepth 2048
 
 namespace turbofan
 
+/-- [turbofan::raft::election::Ask]
+    Source: 'crates/turbofan/src/raft/election.rs', lines 202:0-210:1 -/
+structure raft.election.Ask where
+  term : Std.U64
+  last_term : Std.U64
+  last_index : Std.U64
+  pre_vote : Bool
+  handover : Bool
+  «from» : Std.U8
+
+/-- [turbofan::raft::election::Voter]
+    Source: 'crates/turbofan/src/raft/election.rs', lines 213:0-223:1 -/
+structure raft.election.Voter where
+  term : Std.U64
+  vote : Option Std.U8
+  last_term : Std.U64
+  last_index : Std.U64
+  knows : Bool
+  leads : Bool
+  leader_seen : Bool
+
 end turbofan

@@ -21,14 +21,93 @@ set_option maxRecDepth 2048
 
 namespace turbofan
 
+/-- [turbofan::raft::election::ballot]:
+    Source: 'crates/turbofan/src/raft/election.rs', lines 238:0-254:1 -/
+def raft.election.ballot
+  (ask : raft.election.Ask) (me : raft.election.Voter) :
+  Result (Bool × Bool)
+  := do
+  let (ask1, up_to_date) ←
+    if me.knows
+    then
+      do
+      let b ←
+        if ask.last_term > me.last_term
+        then ok true
+        else
+          if ask.last_term = me.last_term
+          then ok (ask.last_index >= me.last_index)
+          else ok false
+      ok (ask, b)
+    else ok (ask, false)
+  if ask1.pre_vote
+  then
+    if ask1.term > me.term
+    then
+      if up_to_date
+      then
+        if me.leads
+        then ok (false, false)
+        else ok (false, ¬ me.leader_seen)
+      else ok (false, false)
+    else ok (false, false)
+  else
+    if me.leader_seen
+    then
+      if me.leads
+      then
+        let free ←
+          match me.vote with
+          | none => ok true
+          | some v =>
+            if ask1.term > me.term
+            then ok true
+            else ok (v = ask1.from)
+        if ask1.term >= me.term
+        then
+          if free
+          then ok (ask1.term > me.term, up_to_date)
+          else ok (ask1.term > me.term, false)
+        else ok (ask1.term > me.term, false)
+      else
+        if ask1.handover
+        then
+          let free ←
+            match me.vote with
+            | none => ok true
+            | some v =>
+              if ask1.term > me.term
+              then ok true
+              else ok (v = ask1.from)
+          if ask1.term >= me.term
+          then
+            if free
+            then ok (ask1.term > me.term, up_to_date)
+            else ok (ask1.term > me.term, false)
+          else ok (ask1.term > me.term, false)
+        else ok (false, false)
+    else
+      let free ←
+        match me.vote with
+        | none => ok true
+        | some v => if ask1.term > me.term
+                    then ok true
+                    else ok (v = ask1.from)
+      if ask1.term >= me.term
+      then
+        if free
+        then ok (ask1.term > me.term, up_to_date)
+        else ok (ask1.term > me.term, false)
+      else ok (ask1.term > me.term, false)
+
 /-- [turbofan::raft::election::quorum]:
-    Source: 'crates/turbofan/src/raft/election.rs', lines 205:0-207:1 -/
+    Source: 'crates/turbofan/src/raft/election.rs', lines 257:0-259:1 -/
 def raft.election.quorum (voters : Std.Usize) : Result Std.Usize := do
   let i ← voters / 2#usize
   i + 1#usize
 
 /-- [turbofan::raft::election::won]:
-    Source: 'crates/turbofan/src/raft/election.rs', lines 215:0-218:1 -/
+    Source: 'crates/turbofan/src/raft/election.rs', lines 267:0-270:1 -/
 def raft.election.won
   (votes : Std.Usize) (voters : Std.Usize) (doubted : Std.Usize) :
   Result Bool

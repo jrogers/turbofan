@@ -3,8 +3,9 @@ import Turbofan.Funs
 /-!
 Proofs about `raft/`'s pure decisions, as Aeneas translates them from the Rust (`Funs.lean`,
 `translate.sh`): `won` is `Raft.tla`'s `Won`, `quorum_highest` its `AdvanceCommit`'s highest
-index a quorum holds, and `counted` that rule's guard. Neither panics, for any input `won_spec` allows. A Rust overflow, index out
-of bounds or failed `?` would be a `fail` here, which a spec (`⦃ ⦄`) rules out.
+index a quorum holds, `counted` that rule's guard, and `ballot` its `HandleRequestVote`. None
+panics, for any input `won_spec` allows. A Rust overflow, index out of bounds or failed `?` would
+be a `fail` here, which a spec (`⦃ ⦄`) rules out.
 
 `quorum_highest` takes any iterator; it's proved over a list's (`listIter`), the values the
 callers' `filter`/`map`/`chain` yield.
@@ -285,5 +286,30 @@ theorem won_doubt_rule {α : Type} [DecidableEq α] (voters votes doubted : Fins
   · exact Or.inr (Finset.eq_of_subset_of_card_le hv hall)
   · left
     split_ifs at h <;> simp only [ge_iff_le] at h <;> omega
+
+/-- `Raft.tla`'s `HandleRequestVote`: whether the node takes the candidate's term, and grants
+its vote. A request, from a voter that has heard a leader within an election timeout and doesn't
+lead, not handed over to, is refused, its term not taken. Otherwise the vote is `Vote`'s `grant`:
+in the candidate's term, once the node has taken it (`m.term = term`), to the candidate it has
+already voted for in it or to any if none (`vote \in {Nil, m.from}`), with a log at least as up
+to date (`upToDate`), by a node that knows members or a log (`knows`). A pre-vote takes no term,
+and is granted for a later term, up to date, with no leader heard. It never panics. -/
+theorem ballot_spec (ask : raft.election.Ask) (me : raft.election.Voter) :
+    raft.election.ballot ask me ⦃ r =>
+      let upToDate := me.knows ∧ (ask.last_term.val > me.last_term.val ∨
+        ask.last_term.val = me.last_term.val ∧ ask.last_index.val ≥ me.last_index.val)
+      if ask.pre_vote then
+        r = (false, decide (ask.term.val > me.term.val ∧ upToDate ∧ ¬ me.leads ∧ ¬ me.leader_seen))
+      else if me.leader_seen ∧ ¬ me.leads ∧ ¬ ask.handover then r = (false, false)
+      else
+        let newer := ask.term.val > me.term.val
+        let vote := if newer then none else me.vote
+        r = (decide newer, decide (ask.term.val ≥ me.term.val ∧
+          (vote = none ∨ vote = some ask.from) ∧ upToDate)) ⦄ := by
+  obtain ⟨term, lastTerm, lastIndex, preVote, handover, cand⟩ := ask
+  obtain ⟨myTerm, vote, myLastTerm, myLastIndex, knows, leads, seen⟩ := me
+  unfold raft.election.ballot
+  cases vote <;> cases preVote <;> cases knows <;> cases leads <;> cases seen <;> cases handover <;>
+    simp [WP.spec_ok] <;> split_ifs <;> simp_all <;> split_ifs <;> simp_all
 
 end turbofan
