@@ -43,8 +43,21 @@
 (* for the term, and a change of members until a round after it. Every      *)
 (* voter is from 0.9.0 or later: an older one confirms no read.             *)
 (*                                                                          *)
-(* Left out: sessions, services, snapshots, the log window, versions,       *)
-(* stopping and promotion.                                                  *)
+(* Snapshots (`snapshots.rs`), when `MaxSnapshots` allows them: a node      *)
+(* snapshots a committed index and compacts its log for it, keeping a tail  *)
+(* before it, though none from before its latest change of members by it; a *)
+(* leader sends its snapshot to a member whose next entry it no longer      *)
+(* holds; and a member installs one past its commit index, keeping the      *)
+(* entries after it if it holds its last entry, else replacing its log. A   *)
+(* log is kept whole here, but read only from the entry before its first    *)
+(* (`first`), whose term the snapshot or the compaction keeps; what's       *)
+(* before it is what the snapshot stands for, and the properties read       *)
+(* through it. A restart starts from the snapshot, committed to it, and     *)
+(* compacts again; a torn tail may take the log back past the snapshot's    *)
+(* index, and it then starts after it (`Log::resume`).                      *)
+(*                                                                          *)
+(* Left out: sessions, services, the log window in memory (records only on  *)
+(* disk are read back), versions, stopping and promotion.                   *)
 (*                                                                          *)
 (* Promotion (`Raft::promote`) and restore (`driver::restore`) give up      *)
 (* safety on purpose, with the cluster lost: each starts a new cluster, of  *)
@@ -73,7 +86,8 @@ CONSTANTS
     Nil,
     \* [max: reads, rounds: a leader's in a term, leases: BOOLEAN, transfers]; none,
     \* `NoReads` (MCRaft.tla), adds no state.
-    Reads
+    Reads,
+    MaxSnapshots \* snapshots taken, all nodes': none adds no state
 
 ASSUME Initial \subseteq Server /\ Initial # {}
 
@@ -102,14 +116,20 @@ VARIABLES
     handovers,   \* <<term, target>>: a transfer's target may stand, handed over to, from term
     pending,     \* reads waiting at a leader
     answered,    \* reads answered
-    readCount, transfers
+    readCount, transfers,
+    \* Snapshots.
+    first,       \* the log's first index: it's read from the entry before
+    snap,        \* the index the latest snapshot covers to (0: none)
+    snapshots
 
 readVars == <<round, readRound, leaseRound, leaseFrom, lease, sticky, heard, handovers, pending,
               answered, readCount, transfers>>
 \* What a leader's reads are, a term at a time.
 leaderReadVars == <<round, readRound, leaseRound, leaseFrom, lease>>
 
-raftVars == <<currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex, nextIndex,
+snapVars == <<first, snap, snapshots>>
+
+raftVars == <<snapVars, currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex, nextIndex,
               doubt, doubtSince, msgs, elected, committed, truncatedCommitted,
               crashes, torn, changes>>
 
@@ -234,6 +254,9 @@ Init ==
     /\ answered = {}
     /\ readCount = 0
     /\ transfers = 0
+    /\ first = [i \in Server |-> 1]
+    /\ snap = [i \in Server |-> 0]
+    /\ snapshots = 0
 
 \* `become_candidate`: its own vote counts if it's a voter, in doubt if it doubts. With
 \* `handover`, its leader's transfer's target (`TimeoutNow`); else only once it has stopped
@@ -253,7 +276,7 @@ StartElection(i, handover) ==
           /\ msgs' = msgs \cup
                 {[type |-> "RequestVote", term |-> t, from |-> i, to |-> j, handover |-> handover,
                   lastTerm |-> LastTerm(log[i]), lastIndex |-> Len(log[i])] : j \in Server \ {i}}
-    /\ UNCHANGED <<log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, elected, committed,
+    /\ UNCHANGED <<snapVars, log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, elected, committed,
                    truncatedCommitted, crashes, torn, changes, readVars>>
 
 \* `on_request_vote`'s vote: one that knows nothing doesn't vote; the vote says whether it doubts.
@@ -285,7 +308,7 @@ HandleRequestVote(i, m, rest) ==
                             doubt |-> doubt[i], from |-> i, to |-> m.from])
             /\ UNCHANGED <<currentTerm, votedFor, role, votes, doubted>>
        ELSE Vote(i, m, rest)
-    /\ UNCHANGED <<log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, elected, committed,
+    /\ UNCHANGED <<snapVars, log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, elected, committed,
                    truncatedCommitted, crashes, torn, changes, readVars>>
 
 \* `on_vote`: a voter's vote, counted once, and as in doubt if it said so.
@@ -299,7 +322,7 @@ HandleVote(i, m, rest) ==
             /\ doubted' = [doubted EXCEPT ![i] = IF m.doubt THEN @ \cup {m.from} ELSE @]
             /\ UNCHANGED <<currentTerm, votedFor, role>>
     /\ msgs' = rest
-    /\ UNCHANGED <<log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, elected, committed,
+    /\ UNCHANGED <<snapVars, log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, elected, committed,
                    truncatedCommitted, crashes, torn, changes, readVars>>
 
 \* Its reads begin again, with the term (`Reads::default`).
@@ -315,7 +338,7 @@ BecomeLeader(i) ==
     /\ leaseRound' = [leaseRound EXCEPT ![i] = [j \in Server |-> 0]]
     /\ leaseFrom' = [leaseFrom EXCEPT ![i] = 0]
     /\ lease' = [lease EXCEPT ![i] = {}]
-    /\ UNCHANGED <<currentTerm, votedFor, log, commitIndex, votes, doubted, doubt, doubtSince,
+    /\ UNCHANGED <<snapVars, currentTerm, votedFor, log, commitIndex, votes, doubted, doubt, doubtSince,
                    msgs, committed, truncatedCommitted, crashes, torn, changes,
                    sticky, heard, handovers, pending, answered, readCount, transfers>>
 
@@ -323,7 +346,7 @@ BecomeLeader(i) ==
 StepDown(i) ==
     /\ role[i] = "Leader"
     /\ StepDownTo(i, currentTerm[i])
-    /\ UNCHANGED <<log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, msgs, elected, committed,
+    /\ UNCHANGED <<snapVars, log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, msgs, elected, committed,
                    truncatedCommitted, crashes, torn, changes, readVars>>
 
 \* The leader appends `entry`, which ends its doubt if its term is later (`trust`).
@@ -335,7 +358,7 @@ ClientRequest(i) ==
     /\ role[i] = "Leader"
     /\ Len(log[i]) < MaxLog
     /\ AppendOwn(i, [term |-> currentTerm[i], isConfig |-> FALSE, config |-> NoMembers])
-    /\ UNCHANGED <<currentTerm, votedFor, role, commitIndex, votes, doubted, matchIndex, nextIndex,
+    /\ UNCHANGED <<snapVars, currentTerm, votedFor, role, commitIndex, votes, doubted, matchIndex, nextIndex,
                    doubtSince, msgs, elected, committed, truncatedCommitted, crashes, torn, changes,
                    readVars>>
 
@@ -350,21 +373,27 @@ ChangeMembers(i) ==
     /\ changes' = changes + 1
     /\ lease' = [lease EXCEPT ![i] = {}]
     /\ leaseFrom' = [leaseFrom EXCEPT ![i] = IF @ = Beyond THEN @ ELSE round[i] + 1]
-    /\ UNCHANGED <<currentTerm, votedFor, role, commitIndex, votes, doubted, matchIndex, nextIndex,
+    /\ UNCHANGED <<snapVars, currentTerm, votedFor, role, commitIndex, votes, doubted, matchIndex, nextIndex,
                    doubtSince, msgs, elected, committed, truncatedCommitted, crashes, torn,
                    round, readRound, leaseRound, sticky, heard, handovers, pending, answered, readCount, transfers>>
 
 \* `send_append`: to a member, its log from where it sends it that member, to its end; none, a
-\* heartbeat, once the member has it all. Each carries the leader's latest round.
+\* heartbeat, once the member has it all. Each carries the leader's latest round. From before
+\* its log's first entry, its snapshot instead (`resume_snapshot`), whole: what it stands for,
+\* the log to its index, is sent with it, for the properties.
 AppendEntries(i, j) ==
     /\ role[i] = "Leader"
     /\ j \in Members(Config(i)) \ {i}
     /\ LET next == Min({nextIndex[i][j], Len(log[i]) + 1})
-       IN Send([type |-> "AppendEntries", term |-> currentTerm[i], from |-> i, to |-> j,
-                prevIndex |-> next - 1, prevTerm |-> TermAt(log[i], next - 1),
-                entries |-> SubSeq(log[i], next, Len(log[i])), commit |-> commitIndex[i],
-                round |-> round[i]])
-    /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex,
+       IN IF next < first[i]
+          THEN Send([type |-> "InstallSnapshot", term |-> currentTerm[i], from |-> i, to |-> j,
+                     index |-> snap[i], lastTerm |-> TermAt(log[i], snap[i]),
+                     entries |-> SubSeq(log[i], 1, snap[i]), round |-> 0])
+          ELSE Send([type |-> "AppendEntries", term |-> currentTerm[i], from |-> i, to |-> j,
+                     prevIndex |-> next - 1, prevTerm |-> TermAt(log[i], next - 1),
+                     entries |-> SubSeq(log[i], next, Len(log[i])), commit |-> commitIndex[i],
+                     round |-> round[i]])
+    /\ UNCHANGED <<snapVars, currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex,
                    nextIndex, doubt, doubtSince, elected, committed, truncatedCommitted, crashes,
                    torn, changes, readVars>>
 
@@ -375,12 +404,14 @@ Ack(i, m, rest, term, success, index) ==
 
 \* `on_append_entries` and `accept_records`: where the records are new, a conflicting suffix
 \* truncated first; an appended record of a later term ends a doubt; and not the commit, nor
-\* reaching the leader's last index.
+\* reaching the leader's last index. Records before the log's first are skipped (`take`): the
+\* snapshot has them.
 Accept(i, m, rest) ==
     LET l == log[i]
         ent == m.entries
         prev == m.prevIndex
-        conflicts == {k \in 1..Len(ent) : prev + k > Len(l) \/ l[prev + k].term # ent[k].term}
+        conflicts == {k \in 1..Len(ent) :
+                        prev + k >= first[i] /\ (prev + k > Len(l) \/ l[prev + k].term # ent[k].term)}
         c == IF conflicts = {} THEN 0 ELSE Min(conflicts)
         newLog == IF c = 0 THEN l ELSE SubSeq(l, 1, prev + c - 1) \o SubSeq(ent, c, Len(ent))
         cut == c # 0 /\ prev + c <= Len(l)
@@ -410,12 +441,13 @@ HandleAppendEntries(i, m, rest) ==
             /\ IF m.prevIndex > Len(log[i])
                THEN /\ Ack(i, m, rest, m.term, FALSE, Len(log[i]) + 1)
                     /\ UNCHANGED <<log, commitIndex, doubt, truncatedCommitted>>
-               ELSE IF m.prevIndex > 0 /\ log[i][m.prevIndex].term # m.prevTerm
+               \* Before the entry before the log's first, the snapshot's: committed, so matching.
+               ELSE IF m.prevIndex >= first[i] - 1 /\ TermAt(log[i], m.prevIndex) # m.prevTerm
                THEN /\ Ack(i, m, rest, m.term, FALSE,
                            Max({FirstOfTerm(log[i], m.prevIndex), commitIndex[i] + 1}))
                     /\ UNCHANGED <<log, commitIndex, doubt, truncatedCommitted>>
                ELSE Accept(i, m, rest)
-    /\ UNCHANGED <<matchIndex, nextIndex, doubtSince, elected, committed, crashes, torn, changes,
+    /\ UNCHANGED <<snapVars, matchIndex, nextIndex, doubtSince, elected, committed, crashes, torn, changes,
                    leaderReadVars, handovers, pending, answered, readCount, transfers>>
 
 \* `on_append_ack`: a refusal from no further than it had matched lowers it (the follower lost
@@ -440,7 +472,7 @@ HandleAppendAck(i, m, rest) ==
                   /\ leaseRound' = [leaseRound EXCEPT ![i][m.from] = IF m.lease THEN Max({@, r}) ELSE @]
             /\ UNCHANGED <<currentTerm, votedFor, role, votes, doubted>>
     /\ msgs' = rest
-    /\ UNCHANGED <<log, commitIndex, doubt, doubtSince, elected, committed,
+    /\ UNCHANGED <<snapVars, log, commitIndex, doubt, doubtSince, elected, committed,
                    truncatedCommitted, crashes, torn, changes,
                    round, leaseFrom, lease, sticky, heard, handovers, pending, answered, readCount, transfers>>
 
@@ -456,26 +488,40 @@ AdvanceCommit(i) ==
           /\ commitIndex' = [commitIndex EXCEPT ![i] = n]
           /\ committed' = committed \cup
                 {[index |-> k, term |-> log[i][k].term, at |-> currentTerm[i]] : k \in 1..n}
-    /\ UNCHANGED <<currentTerm, votedFor, role, log, votes, doubted, matchIndex, nextIndex, doubt,
+    /\ UNCHANGED <<snapVars, currentTerm, votedFor, role, log, votes, doubted, matchIndex, nextIndex, doubt,
                    doubtSince, msgs, elected, truncatedCommitted, crashes, torn, changes, readVars>>
 
-\* Restarted: the term, vote and log kept, the rest lost; still in doubt if it was, since now.
-\* As if it had heard a leader (`leader_seen_at` starts at the start): still refusing, if it was.
-Restart(i) ==
+\* `compact_point`: where a log is compacted to for a snapshot of `s`, keeping a tail before it
+\* (`log_tail_entries`, any length): never before its first entry, nor before its latest change
+\* of members by `s`, so the members before what's kept are the snapshot's.
+CompactPoints(i, s) ==
+    Max({first[i]} \cup {k \in first[i]..s : log[i][k].isConfig})..s
+
+\* `Log::resume` and `Raft::new`: a log on disk that holds the snapshot's index (to `last`) is
+\* compacted for it again; one that ends before it starts after it.
+Reopen(i, last) ==
+    IF last < snap[i] \/ snap[i] < first[i] THEN {snap[i] + 1}
+    ELSE {to + 1 : to \in CompactPoints(i, snap[i])}
+
+\* Restarted: the term, vote and log kept (to `last`), the rest lost; still in doubt if it was,
+\* since now; its commit index the snapshot's. As if it had heard a leader (`leader_seen_at`
+\* starts at the start): still refusing, if it was.
+Restart(i, last) ==
     /\ sticky' = [sticky EXCEPT ![i] = Reads.leases]
     /\ role' = [role EXCEPT ![i] = "Follower"]
     /\ votes' = [votes EXCEPT ![i] = {}]
     /\ doubted' = [doubted EXCEPT ![i] = {}]
-    /\ commitIndex' = [commitIndex EXCEPT ![i] = 0]
+    /\ commitIndex' = [commitIndex EXCEPT ![i] = snap[i]]
+    /\ \E f \in Reopen(i, last) : first' = [first EXCEPT ![i] = f]
     /\ matchIndex' = [matchIndex EXCEPT ![i] = [j \in Server |-> 0]]
     /\ nextIndex' = [nextIndex EXCEPT ![i] = [j \in Server |-> 1]]
 
 Crash(i) ==
     /\ crashes < MaxCrashes
     /\ crashes' = crashes + 1
-    /\ Restart(i)
+    /\ Restart(i, Len(log[i]))
     /\ doubtSince' = [doubtSince EXCEPT ![i] = IF doubt[i] THEN currentTerm[i] ELSE @]
-    /\ UNCHANGED <<currentTerm, votedFor, log, doubt, msgs, elected, committed,
+    /\ UNCHANGED <<snap, snapshots, currentTerm, votedFor, log, doubt, msgs, elected, committed,
                    truncatedCommitted, torn, changes,
                    leaderReadVars, heard, handovers, pending, answered, readCount, transfers>>
 
@@ -485,24 +531,26 @@ Held(i, l) ==
         LET h == IF s = i THEN l ELSE log[s]
         IN e.index <= Len(h) /\ h[e.index].term = e.term
 
-\* A crash that tears a suffix off the log: the node restarts in doubt.
+\* A crash that tears a suffix off the log on disk, from its first entry on: the node restarts
+\* in doubt. Torn past the snapshot's index, it restarts from the snapshot, which holds the rest.
 TornCrash(i) ==
     /\ torn < MaxTorn
-    /\ \E k \in 0..(Len(log[i]) - 1) :
-          /\ Held(i, SubSeq(log[i], 1, k))
-          /\ log' = [log EXCEPT ![i] = SubSeq(@, 1, k)]
+    /\ \E k \in (first[i] - 1)..(Len(log[i]) - 1) :
+          LET l == SubSeq(log[i], 1, Max({k, snap[i]}))
+          IN /\ Held(i, l)
+             /\ log' = [log EXCEPT ![i] = l]
+             /\ Restart(i, k)
     /\ torn' = torn + 1
-    /\ Restart(i)
     /\ doubt' = [doubt EXCEPT ![i] = TRUE]
     /\ doubtSince' = [doubtSince EXCEPT ![i] = currentTerm[i]]
-    /\ UNCHANGED <<currentTerm, votedFor, msgs, elected, committed, truncatedCommitted,
-                   crashes, changes,
+    /\ UNCHANGED <<snap, snapshots, currentTerm, votedFor, msgs, elected, committed,
+                   truncatedCommitted, crashes, changes,
                    leaderReadVars, heard, handovers, pending, answered, readCount, transfers>>
 
 \* A message lost.
 Drop(m) ==
     /\ msgs' = msgs \ {m}
-    /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex, nextIndex,
+    /\ UNCHANGED <<snapVars, currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex, nextIndex,
                    doubt, doubtSince, elected, committed, truncatedCommitted, crashes, torn, changes,
                    readVars>>
 
@@ -586,6 +634,52 @@ Transfer(i, j) ==
     /\ UNCHANGED <<raftVars, round, readRound, leaseRound, sticky, heard, pending, answered,
                    readCount>>
 
+\* `on_snapshot_saved`: a snapshot of a committed index, newer than its latest, compacts the
+\* log for it.
+Compact(i) ==
+    /\ snapshots < MaxSnapshots
+    /\ \E s \in (snap[i] + 1)..commitIndex[i] : \E to \in CompactPoints(i, s) :
+          /\ snap' = [snap EXCEPT ![i] = s]
+          /\ first' = [first EXCEPT ![i] = to + 1]
+    /\ snapshots' = snapshots + 1
+    /\ UNCHANGED <<currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex,
+                   nextIndex, doubt, doubtSince, msgs, elected, committed, truncatedCommitted,
+                   crashes, torn, changes, readVars>>
+
+\* `install`: past its commit index, the leader's snapshot replaces its log, or, if the log holds
+\* the snapshot's last entry, the log to it, keeping what follows (it may have acked those). Its
+\* last entry's term ends a doubt if later (`trust`). Replacing what it knew committed with
+\* other entries counts as truncating it.
+Install(i, m, rest) ==
+    LET keeps == m.index <= Len(log[i]) /\ log[i][m.index].term = m.lastTerm
+        c == commitIndex[i]
+    IN /\ log' = [log EXCEPT ![i] = IF keeps THEN @ ELSE m.entries]
+       /\ truncatedCommitted' =
+             (truncatedCommitted \/ (~keeps /\ SubSeq(log[i], 1, c) # SubSeq(m.entries, 1, c)))
+       /\ first' = [first EXCEPT ![i] = m.index + 1]
+       /\ snap' = [snap EXCEPT ![i] = m.index]
+       /\ commitIndex' = [commitIndex EXCEPT ![i] = m.index]
+       /\ doubt' = [doubt EXCEPT ![i] = @ /\ ~(m.lastTerm > doubtSince[i])]
+       /\ Ack(i, m, rest, m.term, TRUE, m.index)
+
+\* `on_install_snapshot`: as an append is, but one it has committed already it acks.
+HandleInstallSnapshot(i, m, rest) ==
+    /\ m.type = "InstallSnapshot" /\ m.to = i
+    /\ IF m.term < currentTerm[i]
+       THEN /\ Ack(i, m, rest, currentTerm[i], FALSE, Len(log[i]) + 1)
+            /\ UNCHANGED <<currentTerm, votedFor, role, votes, doubted, log, commitIndex,
+                           doubt, truncatedCommitted, sticky, heard, first, snap>>
+       ELSE /\ Hear(i, m)
+            /\ IF m.term > currentTerm[i] \/ role[i] # "Follower"
+               THEN StepDownTo(i, m.term)
+               ELSE UNCHANGED <<currentTerm, votedFor, role, votes, doubted>>
+            /\ IF m.index <= commitIndex[i]
+               THEN /\ Ack(i, m, rest, m.term, TRUE, m.index)
+                    /\ UNCHANGED <<log, commitIndex, doubt, truncatedCommitted, first, snap>>
+               ELSE Install(i, m, rest)
+    /\ UNCHANGED <<snapshots, matchIndex, nextIndex, doubtSince, elected, committed, crashes, torn,
+                   changes, leaderReadVars, handovers, pending, answered, readCount, transfers>>
+
 Next ==
     \/ \E i \in Server :
           \/ \E handover \in BOOLEAN : StartElection(i, handover)
@@ -594,13 +688,14 @@ Next ==
           \/ Crash(i) \/ TornCrash(i)
           \/ \E j \in Server : AppendEntries(i, j) \/ Transfer(i, j)
           \/ ReadArrive(i) \/ StartRound(i) \/ RenewLease(i) \/ LeaseEnd(i) \/ Expire(i)
-          \/ ConfirmReads(i)
+          \/ ConfirmReads(i) \/ Compact(i)
     \/ \E m \in msgs :
           \/ Drop(m)
           \/ \E again \in BOOLEAN :
                 LET rest == IF again THEN msgs ELSE msgs \ {m}
                 IN \/ HandleRequestVote(m.to, m, rest) \/ HandleVote(m.to, m, rest)
                    \/ HandleAppendEntries(m.to, m, rest) \/ HandleAppendAck(m.to, m, rest)
+                   \/ HandleInstallSnapshot(m.to, m, rest)
 
 Spec == Init /\ [][Next]_vars
 
@@ -634,4 +729,10 @@ CommitsAreCommitted ==
 \* Reads are linearizable: each reflects every write completed, and every read answered, before
 \* it came in. (What it reflects was committed: CommitsAreCommitted.)
 ReadsLinearizable == \A a \in answered : a.index >= a.floor
+
+\* A node's snapshot is of what's committed, and its log is read from no earlier than it.
+SnapshotsCommitted ==
+    \A i \in Server :
+        /\ first[i] - 1 <= snap[i] /\ snap[i] <= commitIndex[i] /\ snap[i] <= Len(log[i])
+        /\ \A n \in 1..snap[i] : \E e \in committed : e.index = n /\ e.term = log[i][n].term
 =============================================================================
