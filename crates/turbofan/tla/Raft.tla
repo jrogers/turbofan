@@ -718,7 +718,9 @@ LeaderCompleteness ==
 \* No index is committed with two different entries.
 StateMachineSafety == \A a, b \in committed : a.index = b.index => a.term = b.term
 
-\* No node truncates what it knows committed (`truncate_from`'s assertion).
+\* No node truncates what it knows committed (`truncate_from`'s assertion). It and
+\* CommitsAreCommitted are proved for any number of servers in `veil/Commits.lean`, without
+\* snapshots or changes of members.
 NoCommittedTruncated == ~truncatedCommitted
 
 \* What a node takes as committed was: what it applies is the cluster's.
