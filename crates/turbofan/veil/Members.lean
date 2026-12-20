@@ -19,6 +19,7 @@ configuration it has now (so the last change committed, too).
 veil module Members
 
 set_option veil.smt.trust false
+set_option synthInstance.maxHeartbeats 400000
 
 type server
 type term
@@ -75,6 +76,8 @@ function wN (C : config) : index
 
 assumption [quorum_intersection] ∀ (Q1 Q2 : quorum) (C1 C2 : config),
   qcfg Q1 C1 ∧ qcfg Q2 C2 ∧ (C1 = C2 ∨ adj C1 C2 ∨ adj C2 C1) → ∃ S, member S Q1 ∧ member S Q2
+-- Each configuration has a voter, so a quorum.
+assumption [quorum_exists] ∀ (C : config), ∃ Q, qcfg Q C
 assumption [zeroT_least] ∀ (T : term), tot.le zeroT T
 assumption [zeroI_least] ∀ (I : index), itot.le zeroI I
 
@@ -84,15 +87,28 @@ ghost relation holds (S : server) (I : index) (E : term) :=
 -- So did `C`'s log when it stood in `T`.
 ghost relation reqHas (C : server) (T : term) (I : index) (E : term) :=
   itot.le I (reqLen C T) ∧ entry (reqSrc C T) I E
--- Index `I` of `T`'s log can never be committed: a quorum moved past `T` without acking it.
--- The configuration the leader of `T` has now.
-ghost relation cur (T : term) (C : config) := cfgAt T (leaderLen T) = C
--- Index `I` of `T`'s log can never be committed: a quorum moved past `T` without acking it, of
--- the configuration `T`'s leader has, or of the one before if it changed since `I`.
+-- Each quorum of the configuration `T`'s leader has has a member past `T` that acked none of its
+-- entries of `T`: it can commit nothing, so change nothing.
+ghost relation idle (T : term) :=
+  ∀ Q, qcfg Q (cfgAt T (leaderLen T)) →
+    ∃ S, member S Q ∧ ¬ tot.le (currentTerm S) T ∧ ∀ N, entry T N T → ¬ acked S T N
+-- The leader of `T` can commit nothing new: a quorum of its configuration has moved past `T`; or
+-- of the one before, without acking the change; or it is idle.
+ghost relation fenced (T : term) :=
+  (∃ Q, qcfg Q (cfgAt T (leaderLen T)) ∧ ∀ S, member S Q → ¬ tot.le (currentTerm S) T) ∨
+  (born (cfgAt T (leaderLen T)) ∧ ∃ Q, qcfg Q (par (cfgAt T (leaderLen T))) ∧
+    ∀ S, member S Q → ¬ tot.le (currentTerm S) T ∧ ¬ acked S T (bI (cfgAt T (leaderLen T)))) ∨
+  idle T
+-- Index `I` of `T`'s log can never be committed: as `fenced`, with those members not having acked
+-- it (or, the parent's quorum, the change if it is before `I`).
 ghost relation dead (T : term) (I : index) :=
-  ∃ Q, (qcfg Q (cfgAt T (leaderLen T)) ∨
-      (qcfg Q (par (cfgAt T (leaderLen T))) ∧ itot.le I (bI (cfgAt T (leaderLen T))))) ∧
-    ∀ S, member S Q → (¬ tot.le (currentTerm S) T ∧ ¬ acked S T I)
+  (∃ Q, qcfg Q (cfgAt T (leaderLen T)) ∧
+    ∀ S, member S Q → ¬ tot.le (currentTerm S) T ∧ ¬ acked S T I) ∨
+  (born (cfgAt T (leaderLen T)) ∧ ∃ Q, qcfg Q (par (cfgAt T (leaderLen T))) ∧
+    ∀ S, member S Q → ¬ tot.le (currentTerm S) T ∧
+      (itot.le I (bI (cfgAt T (leaderLen T))) → ¬ acked S T I) ∧
+      (itot.le (bI (cfgAt T (leaderLen T))) I → ¬ acked S T (bI (cfgAt T (leaderLen T))))) ∨
+  idle T
 
 after_init {
   currentTerm S := zeroT
@@ -166,6 +182,8 @@ action BecomeLeader (i : server) (q : quorum) {
   require qcfg q (cfgAt (src i) (len i))
   require ∀ S, member S q → voteMsg S i (currentTerm i)
   let t := currentTerm i
+  -- Election safety, as `MembersElect.lean` proves it (of the state after this step).
+  require ∀ L, ¬ elected L t
   elected i t := true
   isCand i := false
   isLeader i := true
@@ -297,6 +315,11 @@ invariant [born_at] born C →
   cfgAt (bT C) (bI C) = C ∧ entry (bT C) (bI C) (bT C) ∧ adj (par C) C ∧
   cmtIn (bT C) (wN C) (par C) ∧ cfgAt (bT C) (wN C) = par C ∧
   itot.le (wN C) (bI C) ∧ wN C ≠ bI C
+-- Proved in `MembersElect.lean`, so assumed here.
+trusted invariant [born_between] born C ∧ itot.le (wN C) J ∧ itot.le J (bI C) ∧ J ≠ bI C →
+  cfgAt (bT C) J = par C
+trusted invariant [cfg_c0] (∃ L, elected L T) ∧ itot.le I (leaderLen T) ∧ cfgAt T I = c0 ∧
+  itot.le J I → cfgAt T J = c0
 -- In a leader's log, a configuration from its `Members` entry on.
 invariant [cfg_from] (∃ L, elected L T) ∧ itot.le I (leaderLen T) ∧ cfgAt T I ≠ c0 →
   itot.le (bI (cfgAt T I)) I ∧ entry T (bI (cfgAt T I)) (bT (cfgAt T I)) ∧
@@ -307,15 +330,16 @@ invariant [cfg_from] (∃ L, elected L T) ∧ itot.le I (leaderLen T) ∧ cfgAt 
 invariant [acked_held] acked S T I ∧ entry T I T → holds S I T ∨ dead T I
 invariant [vote_had] voteMsg S C T2 ∧ acked S T I ∧ entry T I T ∧ tot.le T T2 ∧ T ≠ T2 →
   reqHas C T2 I T ∨ dead T I
+invariant [stale_fenced] elected L T ∧ elected L2 T2 ∧ tot.le T T2 ∧ T ≠ T2 → fenced T
 invariant [leader_had] elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧ entry T I T → entry T2 I T ∨ dead T I
 
 #gen_spec
 
--- Parked (#46): these invariants don't yet hold (`#check_invariants`). Still to prove: a stale
--- leader is `dead` by a quorum of a configuration near its own, and a log missing a committed
--- entry misses one committed under a configuration near its own. Both, and so `ElectionSafety`,
--- need leader completeness across changes: there is no smaller step. TLC's `MCMembersThree`
--- covers changes of members meanwhile.
+-- Parked (#46): all but one check passes (`set_option veil.smt.timeout 300` and
+-- `#check_invariants`, about 5 minutes): `LeaderCompleteness` at `BecomeLeader`. Still to prove:
+-- a log missing a committed entry misses one committed under a configuration near its own, so a
+-- quorum that elects it meets one that acked that entry. TLC's `MCMembersThree` covers changes of
+-- members meanwhile.
 
 
 -- Not vacuous: an entry can be committed (by a leader its own quorum, if quorums may be one node).
