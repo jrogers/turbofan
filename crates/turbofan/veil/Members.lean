@@ -217,6 +217,10 @@ action BecomeLeader (i : server) (q : quorum) {
       (adj (cfgAt (src i) (len i)) (cfgAt T (leaderLen T)) ∨
         adj (cfgAt T (leaderLen T)) (cfgAt (src i) (len i))) ∧
       ∀ S N, member S q ∧ entry T N T → ¬ acked S T N)
+  -- And a leader of a later term fences this one from the start: each quorum of this log's
+  -- configuration has a node past it.
+  assert (∃ L T2, elected L T2 ∧ tot.le t T2 ∧ t ≠ T2) →
+    ∀ Q, qcfg Q (cfgAt (src i) (len i)) → ∃ S, member S Q ∧ ¬ tot.le (currentTerm S) t
   elected i t := true
   isCand i := false
   isLeader i := true
@@ -384,14 +388,104 @@ invariant [leader_had] elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧ entry T I T
 #gen_spec
 
 -- Parked (#46): no counterexample, but cvc5 leaves some checks unknown within the timeout with
--- every invariant in hand (`#check_invariants`, about 50 minutes): `leader_had` and
--- `stale_fenced` at `BecomeLeader`, with its lemma, and `vote_had` at `ChangeMembers`. Given only
--- the invariants an argument needs, it can do better: so `ChangeMembers` keeps `leader_had`.
+-- every invariant in hand (`#check_invariants`, about 50 minutes). Given only the invariants an
+-- argument needs, and split into cases in Lean, they go through: the proofs below. What is left
+-- is `BecomeLeader`'s lemmas (its `assert`s), and `MembersComplete.lean`'s.
 prove_veil_invariant_goal ChangeMembers leader_had using wp by
   rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, h_entry_fun, -, -, -, h_entry_matching, -, -, -, -, -, -, h_acked_index, h_acked_elected, h_leader_acked, h_acked_prefix, -, h_cmt_acked, -, h_cfg_matching, -, h_born_at, -, -, h_cfg_from, h_has_commit, h_cmt_cfg, h_acked_held, h_vote_had, h_stale_fenced, h_leader_had⟩
   veil_intro_ho
   veil_fol !
   veil_smt
+
+-- At `ChangeMembers`, of another term nothing in `dead` changes (the configuration is new); of
+-- its own, the new entry is acked only by the leader, which voted in no later term, and an entry
+-- dead before is dead now through the new configuration's parent (the lemma).
+prove_veil_invariant_goal ChangeMembers vote_had using wp by
+  rcases hinv with ⟨-, -, -, -, -, h_msg_term, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_vote_had, -, -⟩
+  intro hlead hle hne hK hadj hfresh n hcmt hcfgn ha1 ha2
+  intro S C T2 T I hv hack hent hle2 hne2
+  by_cases hT : st.currentTerm i = T
+  · subst hT
+    simp at hack hent ⊢
+    have hll : st.len i = st.leaderLen (st.currentTerm i) := (h_leader_log i hlead).2.2
+    by_cases hIj : j = I
+    · exfalso
+      subst hIj
+      by_cases hSi : i = S
+      · subst hSi
+        exact hne2 (TotalOrder.le_antisymm _ _ hle2 (h_msg_term _ _ _ hv))
+      · have h2 := (h_acked_index _ _ _ (hack (fun h => absurd h hSi))).2.1
+        rw [← hll] at h2
+        exact hne (TotalOrder.le_antisymm _ _ hle h2)
+    · have hack' := hack (fun _ => hIj)
+      have hent' := hent hIj
+      rcases h_vote_had S C T2 (st.currentTerm i) I hv hack' hent' hle2 hne2 with hreq | hdead
+      · exact Or.inl ⟨hreq.1, fun _ => hreq.2⟩
+      · obtain ⟨Q, hQ, hS⟩ := ha2 I hent' hdead
+        have hIle : TotalOrder.le I (st.len i) := hll ▸ (h_entry_index _ _ _ hent').2
+        refine Or.inr (Or.inr (Or.inl ⟨Q, hQ, fun S' hS' =>
+          ⟨(hS S' hS').1, fun _ => ⟨fun _ => hIj, (hS S' hS').2⟩, fun hjI => ?_⟩⟩))
+        exact absurd (TotalOrder.le_antisymm _ _ hle (TotalOrder.le_trans _ _ _ hjI hIle)) hne
+  · have hc : ¬ c = st.cfgAt T (st.leaderLen T) := fun h => hfresh T _ h.symm
+    simp [hT, hc] at hack hent ⊢
+    simpa using h_vote_had S C T2 T I hv hack hent hle2 hne2
+
+-- At `BecomeLeader`, of its own term there are no entries before it; for the new leader, an
+-- entry its log lacks is dead, its voters the quorum (the lemma); otherwise nothing changes.
+prove_veil_invariant_goal BecomeLeader leader_had using wp by
+  rcases hinv with ⟨-, -, -, -, -, h_msg_term, -, -, -, -, -, -, h_entry_elected, h_entry_index, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_leader_had⟩
+  intro hcand hq hvotes hnone ha1 ha2 ha3 L T2 T I hel hle2 hne2 hent
+  by_cases hT : st.currentTerm i = T
+  · exfalso
+    subst hT
+    simp at hent
+    have h1 := (h_entry_term _ _ _ hent.2).1
+    have h2 := TotalOrder.le_antisymm _ _ (h_log_src i) h1
+    rw [h2] at hent
+    obtain ⟨L', hL'⟩ := h_entry_elected _ _ _ hent.2
+    simp [hnone L'] at hL'
+  by_cases hT2 : st.currentTerm i = T2
+  · subst hT2
+    simp [hT] at hel hent ⊢
+    obtain ⟨x, hx⟩ := h_entry_elected _ _ _ hent
+    have past : ∀ S, th.member S q = true → ¬ TotalOrder.le (st.currentTerm S) T := fun S hS h =>
+      hne2 (TotalOrder.le_antisymm _ _ hle2
+        (TotalOrder.le_trans _ _ _ (h_msg_term _ _ _ (hvotes S hS)) h))
+    have h2 := ha2 T I x hx hle2 hne2 hent
+    clear ha1 ha2 ha3 h_leader_had h_entry_term h_log_src h_entry_index h_acked_index h_msg_term
+      h_entry_elected hcand hel hnone hvotes
+    veil_intro_ho
+    veil_fol !
+    veil_smt
+  · simp [hT, hT2] at hel hent ⊢
+    simpa using h_leader_had L T2 T I hel hle2 hne2 hent
+
+-- And so `stale_fenced`: of its own term, by the third lemma, as nothing of it was committed or
+-- acked; of an earlier term, its voters the quorum; otherwise nothing changes.
+prove_veil_invariant_goal BecomeLeader stale_fenced using wp by
+  rcases hinv with ⟨-, -, -, -, -, h_msg_term, -, -, -, -, -, -, h_entry_elected, -, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, -, -, -, -, h_committed_in, h_cmt_acked, -, -, -, -, -, -, -, h_has_commit, -, -, -, h_stale_fenced, -⟩
+  intro hcand hq hvotes hnone ha1 ha2 ha3 L T L2 T2 hel hel2 hle2 hne2
+  by_cases hT : st.currentTerm i = T
+  · subst hT
+    simp at hel hel2 ⊢
+    clear ha1 ha2 h_stale_fenced h_msg_term hcand hvotes hel hq
+    veil_intro_ho
+    veil_fol !
+    veil_smt
+  by_cases hT2 : st.currentTerm i = T2
+  · subst hT2
+    simp [hT] at hel hel2 ⊢
+    have past : ∀ S, th.member S q = true → ¬ TotalOrder.le (st.currentTerm S) T := fun S hS h =>
+      hne2 (TotalOrder.le_antisymm _ _ hle2
+        (TotalOrder.le_trans _ _ _ (h_msg_term _ _ _ (hvotes S hS)) h))
+    have h1 := ha1 T L hel hle2 hne2
+    clear ha1 ha2 ha3 h_stale_fenced h_msg_term h_entry_elected h_has_commit h_cmt_acked h_committed_in
+      h_log_src h_entry_term hcand hel2 hnone hvotes
+    veil_intro_ho
+    veil_fol !
+    veil_smt
+  · simp [hT, hT2] at hel hel2 ⊢
+    simpa using h_stale_fenced L T L2 T2 hel hel2 hle2 hne2
 
 
 -- Not vacuous: an entry can be committed (by a leader its own quorum, if quorums may be one node).
