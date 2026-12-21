@@ -194,6 +194,29 @@ action BecomeLeader (i : server) (q : quorum) {
   let t := currentTerm i
   -- Election safety, as `MembersElect.lean` proves it (of the state after this step).
   require ∀ L, ¬ elected L t
+  -- Lemma, proved once here: an earlier leader not yet fenced has the configuration this log has,
+  -- or this log's is the one before it and no voter acked the change, or one a change apart and
+  -- that leader committed nothing and no voter acked an entry of its term.
+  assert ∀ T, (∃ L, elected L T) ∧ tot.le T t ∧ T ≠ t ∧ ¬ fenced T →
+    cfgAt (src i) (len i) = cfgAt T (leaderLen T) ∨
+    (born (cfgAt T (leaderLen T)) ∧ cfgAt (src i) (len i) = par (cfgAt T (leaderLen T)) ∧
+      ∀ S, member S q → ¬ acked S T (bI (cfgAt T (leaderLen T)))) ∨
+    (¬ hasCommit T ∧
+      (adj (cfgAt (src i) (len i)) (cfgAt T (leaderLen T)) ∨
+        adj (cfgAt T (leaderLen T)) (cfgAt (src i) (len i))) ∧
+      ∀ S N, member S q ∧ entry T N T → ¬ acked S T N)
+  -- And so for each entry of its term this log lacks, not already dead.
+  assert ∀ T I, (∃ L, elected L T) ∧ tot.le T t ∧ T ≠ t ∧ entry T I T ∧
+      ¬ (itot.le I (len i) ∧ entry (src i) I T) ∧ ¬ dead T I →
+    (cfgAt (src i) (len i) = cfgAt T (leaderLen T) ∧ ∀ S, member S q → ¬ acked S T I) ∨
+    (born (cfgAt T (leaderLen T)) ∧ cfgAt (src i) (len i) = par (cfgAt T (leaderLen T)) ∧
+      ∀ S, member S q →
+        (itot.le I (bI (cfgAt T (leaderLen T))) → ¬ acked S T I) ∧
+        (itot.le (bI (cfgAt T (leaderLen T))) I → ¬ acked S T (bI (cfgAt T (leaderLen T))))) ∨
+    (¬ hasCommit T ∧
+      (adj (cfgAt (src i) (len i)) (cfgAt T (leaderLen T)) ∨
+        adj (cfgAt T (leaderLen T)) (cfgAt (src i) (len i))) ∧
+      ∀ S N, member S q ∧ entry T N T → ¬ acked S T N)
   elected i t := true
   isCand i := false
   isLeader i := true
@@ -228,6 +251,12 @@ action ChangeMembers (i : server) (j : index) (c : config) {
   -- Each change a configuration of its own (a version), so the one it has now is the last change's.
   require ∀ T I, cfgAt T I ≠ c
   let n :| cmtIn t n (cfgAt t (len i)) ∧ cfgAt t n = cfgAt t (len i)
+  -- Lemma, proved once here: having committed in this configuration, the leader is fenced, and
+  -- its entries dead, only by a quorum of it.
+  assert fenced t →
+    ∃ Q, qcfg Q (cfgAt t (len i)) ∧ ∀ S, member S Q → ¬ tot.le (currentTerm S) t
+  assert ∀ I, entry t I t ∧ dead t I →
+    ∃ Q, qcfg Q (cfgAt t (len i)) ∧ ∀ S, member S Q → ¬ tot.le (currentTerm S) t ∧ ¬ acked S t I
   born c := true
   par c := cfgAt t (len i)
   bT c := t
@@ -354,9 +383,15 @@ invariant [leader_had] elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧ entry T I T
 
 #gen_spec
 
--- Parked (#46): no counterexample, but cvc5 leaves five checks unknown within the timeout
--- (`leader_had` and `stale_fenced` at `BecomeLeader` and `ChangeMembers`, `vote_had` at
--- `ChangeMembers`). `#check_invariants` runs them, in about 50 minutes.
+-- Parked (#46): no counterexample, but cvc5 leaves some checks unknown within the timeout with
+-- every invariant in hand (`#check_invariants`, about 50 minutes): `leader_had` and
+-- `stale_fenced` at `BecomeLeader`, with its lemma, and `vote_had` at `ChangeMembers`. Given only
+-- the invariants an argument needs, it can do better: so `ChangeMembers` keeps `leader_had`.
+prove_veil_invariant_goal ChangeMembers leader_had using wp by
+  rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, h_entry_fun, -, -, -, h_entry_matching, -, -, -, -, -, -, h_acked_index, h_acked_elected, h_leader_acked, h_acked_prefix, -, h_cmt_acked, -, h_cfg_matching, -, h_born_at, -, -, h_cfg_from, h_has_commit, h_cmt_cfg, h_acked_held, h_vote_had, h_stale_fenced, h_leader_had⟩
+  veil_intro_ho
+  veil_fol !
+  veil_smt
 
 
 -- Not vacuous: an entry can be committed (by a leader its own quorum, if quorums may be one node).
