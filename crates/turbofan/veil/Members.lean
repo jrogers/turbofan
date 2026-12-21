@@ -16,6 +16,13 @@ the first `I` entries of `T`'s leader's log is `cfgAt T I`: `c0`, the initial me
 configuration it has now (so the last change committed, too).
 -/
 
+-- Hand proofs below: lean-smt can't translate the state's `CanonicalField` types, so unfold them
+-- first; `smt_leaf` hands a goal, its hypotheses pruned, to cvc5.
+open Lean Elab Tactic in
+elab "unfold_cf" : tactic => liftMetaTactic1 fun g => some <$> Veil.Synthesizer.unfoldCanonicalFields g
+macro "smt_leaf" : tactic =>
+  `(tactic| ((try simp only [Bool.not_eq_true] at *); unfold_cf; veil_intro_ho; veil_fol !; veil_smt))
+
 veil module Members
 
 set_option veil.smt.trust false
@@ -83,6 +90,10 @@ function wN (C : config) : index
 relation hasNext (T : term)
 function nextL (T : term) : term
 function nextW (T : term) : server
+-- Likewise the greatest term before each with a leader (`hasPrev`), and its leader.
+relation hasPrev (T : term)
+function prevL (T : term) : term
+function prevW (T : term) : server
 
 #gen_state
 
@@ -148,6 +159,8 @@ after_init {
   wN C := zeroI
   hasNext T := false
   nextL T := zeroT
+  hasPrev T := false
+  prevL T := zeroT
 }
 
 -- StartElection(i): a later term, its own vote in it, and its log in its RequestVote.
@@ -216,18 +229,9 @@ action BecomeLeader (i : server) (q : quorum) {
       (adj (cfgAt (src i) (len i)) (cfgAt T (leaderLen T)) ∨
         adj (cfgAt T (leaderLen T)) (cfgAt (src i) (len i))) ∧
       ∀ S N, member S q ∧ entry T N T → ¬ acked S T N)
-  -- And so for each entry of its term this log lacks, not already dead.
+  -- And each entry of an earlier leader's own term this log lacks is dead.
   assert ∀ T I, (∃ L, elected L T) ∧ tot.le T t ∧ T ≠ t ∧ entry T I T ∧
-      ¬ (itot.le I (len i) ∧ entry (src i) I T) ∧ ¬ dead T I →
-    (cfgAt (src i) (len i) = cfgAt T (leaderLen T) ∧ ∀ S, member S q → ¬ acked S T I) ∨
-    (born (cfgAt T (leaderLen T)) ∧ cfgAt (src i) (len i) = par (cfgAt T (leaderLen T)) ∧
-      ∀ S, member S q →
-        (itot.le I (bI (cfgAt T (leaderLen T))) → ¬ acked S T I) ∧
-        (itot.le (bI (cfgAt T (leaderLen T))) I → ¬ acked S T (bI (cfgAt T (leaderLen T))))) ∨
-    (¬ hasCommit T ∧
-      (adj (cfgAt (src i) (len i)) (cfgAt T (leaderLen T)) ∨
-        adj (cfgAt T (leaderLen T)) (cfgAt (src i) (len i))) ∧
-      ∀ S N, member S q ∧ entry T N T → ¬ acked S T N)
+      ¬ (itot.le I (len i) ∧ entry (src i) I T) → dead T I
   -- And a leader of a later term fences this one from the start: each quorum of this log's
   -- configuration has a node past it.
   assert (∃ L T2, elected L T2 ∧ tot.le t T2 ∧ t ≠ T2) →
@@ -243,6 +247,9 @@ action BecomeLeader (i : server) (q : quorum) {
   nextW T := if tot.le T t ∧ T ≠ t ∧ (hasNext T → tot.le t (nextL T)) then i else nextW T
   nextL T := if tot.le T t ∧ T ≠ t ∧ (hasNext T → tot.le t (nextL T)) then t else nextL T
   hasNext T := decide $ hasNext T ∨ (tot.le T t ∧ T ≠ t)
+  prevW T := if tot.le t T ∧ T ≠ t ∧ (hasPrev T → tot.le (prevL T) t) then i else prevW T
+  prevL T := if tot.le t T ∧ T ≠ t ∧ (hasPrev T → tot.le (prevL T) t) then t else prevL T
+  hasPrev T := decide $ hasPrev T ∨ (tot.le t T ∧ T ≠ t)
 }
 
 -- ClientRequest(i): an entry of its term, at the next index.
@@ -409,17 +416,19 @@ invariant [leader_req] elected L T ∧ itot.le J (reqLen L T) →
   (entry T J E ↔ entry (reqSrc L T) J E) ∧ cfgAt T J = cfgAt (reqSrc L T) J
 invariant [leader_own] elected L T ∧ entry T J E ∧ ¬ itot.le J (reqLen L T) → E = T
 
+-- The last leader before a term (ghost).
+invariant [prev_elected] hasPrev T → elected (prevW T) (prevL T) ∧ tot.le (prevL T) T ∧ prevL T ≠ T
+invariant [prev_greatest] elected L T0 ∧ tot.le T0 T ∧ T0 ≠ T → hasPrev T ∧ tot.le T0 (prevL T)
+
 #gen_spec
 
 -- Parked (#46): no counterexample, but cvc5 leaves some checks unknown within the timeout with
 -- every invariant in hand (`#check_invariants`, about 50 minutes). Given only the invariants an
 -- argument needs, and split into cases in Lean, they go through: the proofs below. What is left
--- is `BecomeLeader`'s lemmas (its `assert`s), and `MembersComplete.lean`'s. Of the lemmas, the
--- first and third are proved by hand outside this file so far (the first leader after a term is
--- the ghost `nextL`), the second not yet: it needs the last leader before a term likewise.
--- `next_elected` to `leader_own` were checked alone at each action (cvc5, seconds each).
+-- is `MembersComplete.lean`'s lemma. `next_elected` to `prev_greatest` were checked alone at each
+-- action (cvc5, seconds each).
 prove_veil_invariant_goal ChangeMembers leader_had using wp by
-  rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, h_entry_fun, -, -, -, h_entry_matching, -, -, -, -, -, -, h_acked_index, h_acked_elected, h_leader_acked, h_acked_prefix, -, h_cmt_acked, -, h_cfg_matching, -, h_born_at, -, -, h_cfg_from, h_has_commit, h_cmt_cfg, h_acked_held, h_vote_had, h_stale_fenced, h_leader_had, -, -, -, -, -⟩
+  rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, h_entry_fun, -, -, -, h_entry_matching, -, -, -, -, -, -, h_acked_index, h_acked_elected, h_leader_acked, h_acked_prefix, -, h_cmt_acked, -, h_cfg_matching, -, h_born_at, -, -, h_cfg_from, h_has_commit, h_cmt_cfg, h_acked_held, h_vote_had, h_stale_fenced, h_leader_had, -, -, -, -, -, -, -⟩
   veil_intro_ho
   veil_fol !
   veil_smt
@@ -428,7 +437,7 @@ prove_veil_invariant_goal ChangeMembers leader_had using wp by
 -- its own, the new entry is acked only by the leader, which voted in no later term, and an entry
 -- dead before is dead now through the new configuration's parent (the lemma).
 prove_veil_invariant_goal ChangeMembers vote_had using wp by
-  rcases hinv with ⟨-, -, -, -, -, h_msg_term, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_vote_had, -, -, -, -, -, -, -⟩
+  rcases hinv with ⟨-, -, -, -, -, h_msg_term, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_vote_had, -, -, -, -, -, -, -, -, -⟩
   intro hlead hle hne hK hadj hfresh n hcmt hcfgn ha1 ha2
   intro S C T2 T I hv hack hent hle2 hne2
   by_cases hT : st.currentTerm i = T
@@ -460,7 +469,7 @@ prove_veil_invariant_goal ChangeMembers vote_had using wp by
 -- At `BecomeLeader`, of its own term there are no entries before it; for the new leader, an
 -- entry its log lacks is dead, its voters the quorum (the lemma); otherwise nothing changes.
 prove_veil_invariant_goal BecomeLeader leader_had using wp by
-  rcases hinv with ⟨-, -, -, -, -, h_msg_term, -, -, -, -, -, -, h_entry_elected, h_entry_index, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_leader_had, -, -, -, -, -⟩
+  rcases hinv with ⟨-, -, -, -, -, h_msg_term, -, -, -, -, -, -, h_entry_elected, h_entry_index, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_leader_had, -, -, -, -, -, -, -⟩
   intro hcand hq hvotes hnone hcomp ha1 ha2 ha3 L T2 T I hel hle2 hne2 hent
   by_cases hT : st.currentTerm i = T
   · exfalso
@@ -490,7 +499,7 @@ prove_veil_invariant_goal BecomeLeader leader_had using wp by
 -- And so `stale_fenced`: of its own term, by the third lemma, as nothing of it was committed or
 -- acked; of an earlier term, its voters the quorum; otherwise nothing changes.
 prove_veil_invariant_goal BecomeLeader stale_fenced using wp by
-  rcases hinv with ⟨-, -, -, -, -, h_msg_term, -, -, -, -, -, -, h_entry_elected, -, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, -, -, -, -, h_committed_in, h_cmt_acked, -, -, -, -, -, -, -, h_has_commit, -, -, -, h_stale_fenced, -, -, -, -, -, -⟩
+  rcases hinv with ⟨-, -, -, -, -, h_msg_term, -, -, -, -, -, -, h_entry_elected, -, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, -, -, -, -, h_committed_in, h_cmt_acked, -, -, -, -, -, -, -, h_has_commit, -, -, -, h_stale_fenced, -, -, -, -, -, -, -, -⟩
   intro hcand hq hvotes hnone hcomp ha1 ha2 ha3 L T L2 T2 hel hel2 hle2 hne2
   by_cases hT : st.currentTerm i = T
   · subst hT
@@ -513,6 +522,168 @@ prove_veil_invariant_goal BecomeLeader stale_fenced using wp by
     veil_smt
   · simp [hT, hT2] at hel hel2 ⊢
     simpa using h_stale_fenced L T L2 T2 hel hel2 hle2 hne2
+
+
+-- `BecomeLeader`'s lemmas (its `assert`s). The first: an earlier leader not fenced is the last
+-- of all, so its log, like this one, has each entry committed before; their configurations are
+-- then near, and its voters fence it. The third likewise of the first leader after this term,
+-- its log at its request's length. The second, by contradiction: the last leader before this
+-- term has the entry, and each entry committed before; no voter acked it, so it is dead.
+prove_veil_invariant_goal BecomeLeader doesNotThrow using wp by
+  rcases hinv with ⟨h_LeaderCompleteness, -, -, -, -, h_msg_term, h_elected_by_quorum, h_elected_stood, -, h_cand_req, -, -, h_entry_elected, h_entry_index, h_entry_term, h_entry_fun, h_entry_sorted, h_entry_full, h_entry_origin, h_entry_matching, h_log_last, h_log_empty, h_log_src, h_req_last, h_req_empty, h_req_before, h_acked_index, -, -, h_acked_prefix, h_committed_in, h_cmt_acked, h_cfg_zero, h_cfg_matching, h_cfg_born, h_born_at, h_born_between, h_cfg_c0, h_cfg_from, h_has_commit, h_cmt_cfg, -, h_vote_had, h_stale_fenced, h_leader_had, h_next_elected, h_next_least, h_req_src, h_leader_req, h_leader_own, h_prev_elected, h_prev_greatest⟩
+  intro hcand hq hvotes hnone hcomp
+  have hcomp0 : ∀ T0 N J E, st.committed T0 N = true → TotalOrder.le T0 (st.currentTerm i) →
+      ¬ T0 = st.currentTerm i → TotalOrder.le J N → st.entry T0 J E = true →
+      TotalOrder.le J (st.len i) ∧ st.entry (st.src i) J E = true := by
+    intro T0 N J E a b c d e
+    obtain ⟨-, hs, hl, -⟩ := h_cand_req i hcand
+    have h := hcomp T0 N J E a b c d e
+    rw [← hs, ← hl] at h
+    exact h
+  split_ifs with h1 h2
+  · intro L2 T2 hel2 hle2 hne2 Q hQ hQt
+    exfalso
+    obtain ⟨hn, -⟩ := h_next_least L2 T2 (st.currentTerm i) hel2 hle2 hne2
+    obtain ⟨hel', hle', hne'⟩ := h_next_elected _ hn
+    have NoMid : ∀ L0 T0, st.elected L0 T0 = true → TotalOrder.le (st.currentTerm i) T0 →
+        TotalOrder.le (st.nextL (st.currentTerm i)) T0 := by
+      intro L0 T0 h h'
+      by_cases h0 : st.currentTerm i = T0
+      · subst h0; simp [hnone L0] at h
+      · exact (h_next_least L0 T0 _ h h' h0).2
+    obtain ⟨Q', hQ', hv'⟩ := h_elected_by_quorum _ _ hel'
+    have past' : ∀ S, th.member S Q' = true → ¬ TotalOrder.le (st.currentTerm S) (st.currentTerm i) :=
+      fun S hS h => hne' (TotalOrder.le_antisymm _ _ hle'
+        (TotalOrder.le_trans _ _ _ (h_msg_term _ _ _ (hv' S hS)) h))
+    have F2' : ∀ T0 N J E, st.committed T0 N = true → TotalOrder.le T0 (st.currentTerm i) →
+        ¬ T0 = st.currentTerm i → TotalOrder.le J N → st.entry T0 J E = true →
+        TotalOrder.le J (st.reqLen (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) ∧
+        st.entry (st.reqSrc (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) J E = true := by
+      intro T0 N J E hc h0 h0' hJ hE
+      have hlt : TotalOrder.le T0 (st.nextL (st.currentTerm i)) := TotalOrder.le_trans _ _ _ h0 hle'
+      have hne0 : ¬ T0 = st.nextL (st.currentTerm i) := fun h =>
+        hne' (TotalOrder.le_antisymm _ _ hle' (h ▸ h0))
+      have hE' := h_LeaderCompleteness T0 N _ _ J E hc hel' hlt hne0 hJ hE
+      have hK : TotalOrder.le J (st.reqLen (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) := by
+        by_contra hK
+        have := h_leader_own _ _ J E hel' hE' hK
+        have hET := (h_entry_term _ _ _ hE).1
+        rw [this] at hET
+        exact hne0 (TotalOrder.le_antisymm _ _ hlt hET)
+      refine ⟨hK, ?_⟩
+      rw [← (h_leader_req _ _ J E hel' hK).1]
+      exact hE'
+    -- In the first later leader's own log, at its request's length.
+    have hK : TotalOrder.le (st.reqLen (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) (st.leaderLen (st.nextL (st.currentTerm i))) := by
+      by_cases h0 : (st.reqLen (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) = th.zeroI
+      · rw [h0]; exact has.2.2.2 _
+      · have hl := h_req_last _ _ (h_elected_stood _ _ hel') h0
+        rw [← (h_leader_req _ _ _ _ hel' (TotalOrder.le_refl _)).1] at hl
+        exact (h_entry_index _ _ _ hl).2
+    have G2 : ∀ T0 N J E, st.committed T0 N = true → TotalOrder.le T0 (st.currentTerm i) →
+        ¬ T0 = st.currentTerm i → TotalOrder.le J N → st.entry T0 J E = true →
+        TotalOrder.le J (st.reqLen (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) ∧ st.entry (st.nextL (st.currentTerm i)) J E = true := by
+      intro T0 N J E a b c d e
+      obtain ⟨h1', h2'⟩ := F2' T0 N J E a b c d e
+      exact ⟨h1', (h_leader_req _ _ J E hel' h1').1 ▸ h2'⟩
+    have G3 : ∀ J E, TotalOrder.le J (st.reqLen (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) → st.entry (st.nextL (st.currentTerm i)) J E = true →
+        TotalOrder.le E (st.currentTerm i) ∧ ¬ E = st.currentTerm i := by
+      intro J E hJ hE
+      rw [(h_leader_req _ _ J E hel' hJ).1] at hE
+      have hr := h_req_src _ _ (h_elected_stood _ _ hel')
+      obtain ⟨L0, hL0⟩ := h_entry_elected _ _ _ hE
+      have hER := (h_entry_term _ _ _ hE).1
+      have hRT : ¬ TotalOrder.le (st.currentTerm i) (st.reqSrc (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) := fun h =>
+        hr.2 (TotalOrder.le_antisymm _ _ hr.1 (NoMid L0 _ hL0 h))
+      rcases TotalOrder.le_total (st.reqSrc (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) (st.currentTerm i) with h | h
+      · exact ⟨TotalOrder.le_trans _ _ _ hER h, fun hE' => hRT (hE' ▸ hER)⟩
+      · exact absurd h hRT
+    have hcfg : st.cfgAt (st.nextL (st.currentTerm i)) (st.reqLen (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) = st.cfgAt (st.reqSrc (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) (st.reqLen (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) := (h_leader_req _ _ _ (st.currentTerm i) hel' (TotalOrder.le_refl _)).2
+    have near : st.cfgAt (st.src i) (st.len i) = st.cfgAt (st.nextL (st.currentTerm i)) (st.reqLen (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i))) ∨
+        th.adj (st.cfgAt (st.src i) (st.len i)) (st.cfgAt (st.nextL (st.currentTerm i)) (st.reqLen (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i)))) = true ∨
+        th.adj (st.cfgAt (st.nextL (st.currentTerm i)) (st.reqLen (st.nextW (st.currentTerm i)) (st.nextL (st.currentTerm i)))) (st.cfgAt (st.src i) (st.len i)) = true := by
+      clear h1 hQt past' hv' hQ' hQ Q Q' h_stale_fenced h_leader_had h_vote_had h_LeaderCompleteness hcomp h_prev_elected h_prev_greatest
+        F2' NoMid hcfg h_leader_req h_leader_own h_req_src h_next_elected h_next_least h_elected_by_quorum
+        h_req_last h_req_empty h_req_before h_elected_stood
+      simp only [Bool.not_eq_true] at *
+      unfold_cf
+      veil_intro_ho
+      veil_fol !
+      veil_smt
+    rw [hcfg] at near
+    obtain ⟨S, hS1, hS2⟩ := has.1 _ _ _ _ hQ hQ' near
+    exact past' S hS2 (hQt S hS1)
+  · exfalso; apply h2
+    intro T I hL hle hne hent hmiss
+    obtain ⟨L, hL⟩ := hL
+    by_contra hnd
+    -- No voter acked an entry of T's up to I this log lacks: else it is dead, and so is I.
+    have qa : ∀ S N, th.member S q = true → st.entry T N T = true → TotalOrder.le N I →
+        st.acked S T N = true → TotalOrder.le N (st.len i) ∧ st.entry (st.src i) N T = true := by
+      clear h1 h_stale_fenced h_leader_had h_LeaderCompleteness hcomp hcomp0 h_next_elected h_next_least
+        h_req_src h_leader_req h_leader_own h_prev_elected h_prev_greatest h_elected_by_quorum h_cmt_cfg
+        h_born_between h_cfg_c0 h_cfg_from h_born_at h_cfg_born h_cfg_matching h_cfg_zero h_cmt_acked
+        h_committed_in h_has_commit
+      smt_leaf
+    obtain ⟨hP, hTP⟩ := h_prev_greatest L T (st.currentTerm i) hL hle hne
+    obtain ⟨hPel, hPle, hPne⟩ := h_prev_elected _ hP
+    -- The last leader before t has it.
+    have EP : st.entry (st.prevL (st.currentTerm i)) I T = true := by
+      by_cases hTP' : T = (st.prevL (st.currentTerm i))
+      · subst hTP'; exact hent
+      · have h := h_leader_had _ _ T I hPel hTP hTP' hent
+        clear qa h1 h_stale_fenced h_LeaderCompleteness hcomp hcomp0 h_vote_had h_next_elected
+          h_next_least h_req_src h_leader_req h_leader_own h_prev_greatest h_elected_by_quorum
+        smt_leaf
+    -- And each entry committed before t.
+    have CP : ∀ T0 N J E, st.committed T0 N = true → TotalOrder.le T0 (st.currentTerm i) → ¬ T0 = (st.currentTerm i) →
+        TotalOrder.le J N → st.entry T0 J E = true → st.entry (st.prevL (st.currentTerm i)) J E = true := by
+      intro T0 N J E hc h0 h0' hJ hE
+      obtain ⟨C, hC⟩ := h_committed_in T0 N hc
+      obtain ⟨L0, hL0⟩ := h_entry_elected _ _ _ (h_cmt_acked _ _ _ hC).2.1
+      have h0P := (h_prev_greatest L0 T0 _ hL0 h0 h0').2
+      by_cases hT0 : T0 = (st.prevL (st.currentTerm i))
+      · subst hT0; exact hE
+      · exact h_LeaderCompleteness T0 N _ _ J E hc hPel h0P hT0 hJ hE
+    have nearP : (st.cfgAt (st.src i) (st.len i)) = (st.cfgAt (st.prevL (st.currentTerm i)) (st.leaderLen (st.prevL (st.currentTerm i)))) ∨ th.adj (st.cfgAt (st.src i) (st.len i)) (st.cfgAt (st.prevL (st.currentTerm i)) (st.leaderLen (st.prevL (st.currentTerm i)))) = true ∨ th.adj (st.cfgAt (st.prevL (st.currentTerm i)) (st.leaderLen (st.prevL (st.currentTerm i)))) (st.cfgAt (st.src i) (st.len i)) = true := by
+      clear qa EP h1 h2 hnd hmiss hent hL hle hne h_stale_fenced h_leader_had h_vote_had h_LeaderCompleteness
+        hcomp h_next_elected h_next_least h_req_src h_leader_req h_leader_own h_prev_greatest
+        h_elected_by_quorum h_req_last h_req_empty h_req_before h_elected_stood
+      smt_leaf
+    clear h1 h_stale_fenced h_LeaderCompleteness hcomp h_next_elected h_next_least h_req_src h_leader_req
+      h_leader_own h_prev_greatest h_elected_by_quorum h_req_last h_req_empty h_req_before h_elected_stood
+      h_leader_had h2
+    revert nearP qa EP
+    unfold_cf
+    veil_intro_ho
+    veil_fol !
+    veil_smt
+  · exfalso; apply h1
+    intro T hL hle hne hnf
+    obtain ⟨L, hL⟩ := hL
+    have F1 : ∀ L2 T2, st.elected L2 T2 = true → TotalOrder.le T2 T := by
+      intro L2 T2 h
+      rcases TotalOrder.le_total T2 T with h' | h'
+      · exact h'
+      · by_cases hTT : T = T2
+        · subst hTT; exact TotalOrder.le_refl _
+        · have hf := h_stale_fenced L T L2 T2 hL h h' hTT
+          simp only [Bool.not_eq_true] at hf hnf
+          exact absurd hf hnf
+    have F2 : ∀ T0 N J E, st.committed T0 N = true → TotalOrder.le T0 (st.currentTerm i) →
+        ¬ T0 = st.currentTerm i → TotalOrder.le J N → st.entry T0 J E = true → st.entry T J E = true := by
+      intro T0 N J E hc h0 h0' hJ hE
+      obtain ⟨C, hC⟩ := h_committed_in T0 N hc
+      obtain ⟨L0, hL0⟩ := h_entry_elected _ _ _ (h_cmt_acked _ _ _ hC).2.1
+      by_cases hT0 : T0 = T
+      · subst hT0; exact hE
+      · exact h_LeaderCompleteness T0 N L T J E hc hL (F1 L0 T0 hL0) hT0 hJ hE
+    simp only [Bool.not_eq_true] at *
+    clear h1 h_leader_had h_stale_fenced h_LeaderCompleteness hcomp h_next_elected h_next_least h_req_src h_leader_req h_leader_own h_elected_by_quorum h_elected_stood h_req_last h_req_empty h_req_before h_prev_elected h_prev_greatest
+    unfold_cf
+    veil_intro_ho
+    veil_fol !
+    veil_smt
 
 
 -- Not vacuous: an entry can be committed (by a leader its own quorum, if quorums may be one node).
