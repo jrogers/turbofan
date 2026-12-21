@@ -20,6 +20,7 @@ veil module Members
 
 set_option veil.smt.trust false
 set_option synthInstance.maxHeartbeats 400000
+set_option veil.smt.timeout 1200
 
 type server
 type term
@@ -60,10 +61,16 @@ function reqLast (C : server) (T : term) : term
 relation acked (S : server) (T : term) (I : index)
 -- The leader of `T` committed its log up to `I`.
 relation committed (T : term) (I : index)
+-- The leader of `T` has committed something.
+relation hasCommit (T : term)
+-- One such commit's index.
+function cmtAt (T : term) : index
 -- The configuration after the first `I` entries of the leader of `T`'s log.
 function cfgAt (T : term) (I : index) : config
 -- The leader of `T` committed up to `I` with a quorum of `C`.
 relation cmtIn (T : term) (I : index) (C : config)
+-- Its log's length then: `C` is the configuration there.
+function cmtLen (T : term) (I : index) (C : config) : index
 -- Each change's configuration: made by the leader of `bT C` at `bI C`, from `par C`, allowed by
 -- its commit up to `wN C` (with `par C`).
 relation born (C : config)
@@ -88,9 +95,9 @@ ghost relation holds (S : server) (I : index) (E : term) :=
 ghost relation reqHas (C : server) (T : term) (I : index) (E : term) :=
   itot.le I (reqLen C T) ∧ entry (reqSrc C T) I E
 -- Each quorum of the configuration `T`'s leader has has a member past `T` that acked none of its
--- entries of `T`: it can commit nothing, so change nothing.
+-- entries of `T`, and it has committed nothing: it can commit nothing, so change nothing.
 ghost relation idle (T : term) :=
-  ∀ Q, qcfg Q (cfgAt T (leaderLen T)) →
+  ¬ hasCommit T ∧ ∀ Q, qcfg Q (cfgAt T (leaderLen T)) →
     ∃ S, member S Q ∧ ¬ tot.le (currentTerm S) T ∧ ∀ N, entry T N T → ¬ acked S T N
 -- The leader of `T` can commit nothing new: a quorum of its configuration has moved past `T`; or
 -- of the one before, without acking the change; or it is idle.
@@ -124,8 +131,11 @@ after_init {
   lastTerm S := zeroT
   acked S T I := false
   committed T I := false
+  hasCommit T := false
+  cmtAt T := zeroI
   cfgAt T I := c0
   cmtIn T I C := false
+  cmtLen T I C := zeroI
   born C := false
   par C := c0
   bT C := zeroT
@@ -254,11 +264,15 @@ action Commit (i : server) (q : quorum) (n : index) {
   require qcfg q (cfgAt (currentTerm i) (len i))
   require ∀ S, member S q → acked S (currentTerm i) n
   committed (currentTerm i) n := true
+  hasCommit (currentTerm i) := true
+  cmtAt (currentTerm i) := n
   cmtIn (currentTerm i) n (cfgAt (currentTerm i) (len i)) := true
+  cmtLen (currentTerm i) n (cfgAt (currentTerm i) (len i)) := len i
 }
 
 -- LeaderCompleteness: a leader of a later term has every committed entry.
-safety [LeaderCompleteness]
+-- Proved in `MembersComplete.lean` (of the state before each step), so assumed here.
+trusted invariant [LeaderCompleteness]
   committed T N ∧ elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧ itot.le J N ∧ entry T J E → entry T2 J E
 
 -- Elections.
@@ -325,6 +339,11 @@ invariant [cfg_from] (∃ L, elected L T) ∧ itot.le I (leaderLen T) ∧ cfgAt 
   itot.le (bI (cfgAt T I)) I ∧ entry T (bI (cfgAt T I)) (bT (cfgAt T I)) ∧
   ∀ J, itot.le (bI (cfgAt T I)) J ∧ itot.le J I → cfgAt T J = cfgAt T I
 
+invariant [has_commit] (committed T N → hasCommit T) ∧ (hasCommit T → committed T (cmtAt T))
+-- Proved in `MembersComplete.lean`, so assumed here.
+trusted invariant [cmt_cfg] cmtIn T N C →
+  itot.le N (cmtLen T N C) ∧ itot.le (cmtLen T N C) (leaderLen T) ∧ cfgAt T (cmtLen T N C) = C
+
 -- Why: an entry acked in its term is still held, unless it can never be committed; so is it in
 -- the log of a candidate that node then voted for, and in the log of each later leader.
 invariant [acked_held] acked S T I ∧ entry T I T → holds S I T ∨ dead T I
@@ -335,11 +354,9 @@ invariant [leader_had] elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧ entry T I T
 
 #gen_spec
 
--- Parked (#46): all but one check passes (`set_option veil.smt.timeout 300` and
--- `#check_invariants`, about 5 minutes): `LeaderCompleteness` at `BecomeLeader`. Still to prove:
--- a log missing a committed entry misses one committed under a configuration near its own, so a
--- quorum that elects it meets one that acked that entry. TLC's `MCMembersThree` covers changes of
--- members meanwhile.
+-- Parked (#46): no counterexample, but cvc5 leaves five checks unknown within the timeout
+-- (`leader_had` and `stale_fenced` at `BecomeLeader` and `ChangeMembers`, `vote_had` at
+-- `ChangeMembers`). `#check_invariants` runs them, in about 50 minutes.
 
 
 -- Not vacuous: an entry can be committed (by a leader its own quorum, if quorums may be one node).

@@ -1,5 +1,5 @@
 name = "raft"
-defaultTargets = ["Raft", "Elections", "Logs", "Members", "Commits", "MembersElect"]
+defaultTargets = ["Raft", "Elections", "Logs", "Members", "Commits", "MembersElect", "MembersComplete"]
 
 [[require]]
 name = "veil"
@@ -23,3 +23,6 @@ name = "Commits"
 
 [[lean_lib]]
 name = "MembersElect"
+
+[[lean_lib]]
+name = "MembersComplete"
