@@ -22,6 +22,8 @@ a patch version (0.1.1) doesn't.
   entries before its term was durable. Crashing just then, it could lead the same term again with
   other entries, and a learner that had the first ones kept them, its log no longer the voter's.
   They now wait for the term.
+- A leader held up for longer than the election timeout (a paused machine, say) could stand down
+  though its followers' acks had arrived meanwhile: it now takes what's queued before it checks.
 
 ## 0.14.3 (2026-12-04)
 

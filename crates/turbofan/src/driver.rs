@@ -679,9 +679,21 @@ impl<S: Service + 'static> Core<S> {
                         taken += self.handle(input)?;
                     }
                 }
-                () = tokio::time::sleep_until(wake.into()), if take_inputs => self.node.on_tick(self.clock.now()),
+                () = tokio::time::sleep_until(wake.into()), if take_inputs => self.tick(&mut rx)?,
             }
         }
+    }
+
+    /// Ticks the node, once it has taken what its peers have sent: held up for an election timeout,
+    /// it would otherwise act on their silence with their acks and appends waiting. Only what's
+    /// queued now ([`MAX_QUEUED_INPUTS`] at most), so a busy queue doesn't put the tick off.
+    fn tick(&mut self, rx: &mut mpsc::Receiver<Input>) -> io::Result<()> {
+        for _ in 0..rx.len() {
+            let Ok(input) = rx.try_recv() else { break };
+            self.handle(input)?;
+        }
+        self.node.on_tick(self.clock.now());
+        Ok(())
     }
 
     /// Hands `input` to the node, returning how many inputs it counts as: a connection's, its
@@ -2036,22 +2048,101 @@ mod tests {
         assert!(from_now > ahead / 2 && from_now <= ahead, "due in {from_now:?}");
     }
 
+    struct Nothing;
+
+    impl Service for Nothing {
+        fn on_message(&mut self, _: &mut node::Ctx, _: node::SessionId, _: &[u8]) {}
+        fn snapshot(&self) -> node::SnapshotWriter {
+            Box::new(|_| Ok(()))
+        }
+        fn restore(&mut self, _: &mut dyn io::Read) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The core of node 1 of three, its files in `dir`, dialling no one, and its queue.
+    fn core(dir: &Path) -> (Core<Nothing>, mpsc::Receiver<Input>) {
+        let unused = "127.0.0.1:1".parse().unwrap();
+        let members = (1..=3).map(|id| Member::new(NodeId(id), "", "", "")).collect();
+        let mut node = node::Config::new(NodeId(1), members);
+        (node.raft.election_timeout, node.raft.heartbeat) = (Duration::from_millis(100), Duration::from_millis(20));
+        let config = Config::new(node, 1, dir, Vec::new(), unused, unused);
+        let (node, storage, lock, clock) = open_node(&config, Nothing).unwrap();
+        let (inputs, rx) = mpsc::channel(MAX_QUEUED_INPUTS);
+        let core = Core {
+            node,
+            snapshots: storage.snapshots.clone(),
+            storage: Some(storage),
+            pipeline: Pipeline::default(),
+            writing: None,
+            fsync: config.log_fsync,
+            written_inline: None,
+            lock,
+            inputs,
+            clock,
+            published: Instant::now(),
+            hello: Hello { service_id: 1, node_id: Some(NodeId(1)), epoch: Arc::new(AtomicU64::new(0)) },
+            peer_token: Arc::from(&[][..]),
+            tls: tls::start(None, OnFault::default()).unwrap().0,
+            peer_ids: false,
+            contacts: Vec::new(),
+            peers: HashMap::new(),
+            dials: JoinSet::new(),
+            peer_io: tokio::runtime::Handle::current(),
+            conns: HashMap::new(),
+            faults: OnFault::default(),
+        };
+        (core, rx)
+    }
+
+    /// A leader held up for longer than an election timeout, a follower's ack queued meanwhile,
+    /// still leads: it takes the ack before it checks it has a quorum. With none queued, it
+    /// stands down.
+    #[tokio::test]
+    async fn a_leader_held_up_takes_the_acks_queued_before_it_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut rx) = core(dir.path());
+        let from_2 = |message: &dyn Fn(&mut Vec<u8>)| {
+            let mut frame = Vec::new();
+            message(&mut frame);
+            Input::Peer(NodeId(2), vec![frame])
+        };
+        let round = core.node.next_deadline();
+        core.node.on_tick(round);
+        for (term, pre_vote) in [(0, 1), (1, 0)] {
+            let vote = wire::Vote { term, granted: 1, pre_vote, doubt: 0, round };
+            core.handle(from_2(&|frame| codec::encode_frame(&vote, frame).unwrap())).unwrap();
+        }
+        assert_eq!(core.node.raft().role(), Role::Leader);
+
+        let ack = wire::AppendAck {
+            term: 1,
+            success: 1,
+            index: 0,
+            snapshot_index: 0,
+            protocol: 0,
+            service_version: 0,
+            prev_index: 0,
+            read_round: 0,
+            lease_window: 0,
+        };
+        // Past the deadline the clock was put forward to above, and an election timeout more.
+        let held_up = Duration::from_millis(350);
+        std::thread::sleep(held_up);
+        core.inputs.try_send(from_2(&|frame| codec::encode_frame(&ack, frame).unwrap())).unwrap();
+        core.tick(&mut rx).unwrap();
+        assert_eq!(core.node.raft().role(), Role::Leader, "it had an ack waiting");
+        std::thread::sleep(held_up);
+        core.tick(&mut rx).unwrap();
+        assert_eq!(core.node.raft().role(), Role::Follower, "it had none");
+    }
+
     /// A node configured wrong doesn't serve: its error is returned.
     #[tokio::test]
     async fn serve_returns_why_it_cant_start() {
         let unused = "127.0.0.1:1".parse().unwrap();
         let mut config = Config::new(node::Config::new(NodeId(1), Vec::new()), 1, "unused", Vec::new(), unused, unused);
         config.admin_token = Some(vec![b'a'; MAX_TOKEN_BYTES + 1]);
-        struct Nothing;
-        impl Service for Nothing {
-            fn on_message(&mut self, _: &mut node::Ctx, _: node::SessionId, _: &[u8]) {}
-            fn snapshot(&self) -> node::SnapshotWriter {
-                Box::new(|_| Ok(()))
-            }
-            fn restore(&mut self, _: &mut dyn io::Read) -> io::Result<()> {
-                Ok(())
-            }
-        }
         let served = tokio::time::timeout(Duration::from_secs(5), serve(config, Nothing)).await;
         assert_eq!(served.expect("returned at once").unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
