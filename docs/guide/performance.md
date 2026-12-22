@@ -168,7 +168,7 @@ which comes from the nodes' own metrics.
 
 Three nodes on machines of their own, and the benchmark driving them from a fourth
 (`BENCH_CLUSTER`), on three AWS types of 8 vCPUs with local NVMe instance storage, one cluster
-placement group in us-east-1, Ubuntu 24.04, Rust 1.100.1, at commit `e153391` (0.14.3), December
+placement group in us-east-1, Ubuntu 24.04, Rust 1.100.1, at commit `a03b0c1` (after 0.14.3), December
 2026: fat LTO, nodes and clients on jemalloc (see the allocator, above), `c9gd` built for its CPU
 (see Graviton, above), the NICs' interrupt moderation off, their interrupts on CPU 0 and the rest
 pinned, busy polling (see above), with `scripts/aws-bench.sh`, whose defaults those are. Each
@@ -177,32 +177,32 @@ instance storage, except the EBS row, on the root volume (gp3).
 
 | run, nodes apart | `c6id`, Xeon Ice Lake | `c8id`, Xeon Granite Rapids | `c9gd`, Graviton5 |
 |---|---:|---:|---:|
-| latency, 1 × 1 (p50) | 183 µs | 227 µs | 69 µs |
-| throughput, 8 × 256 | 1,532,253 | 1,772,300 | 2,898,046 |
-| query throughput | 2,581,125 | 3,276,493 | 4,714,893 |
-| latency, fsync (p50) | 324 µs | 411 µs | 128 µs |
-| throughput, fsync | 1,478,897 | 1,605,965 | 2,800,214 |
-| throughput, TLS | 1,425,976 | 1,756,172 | 2,847,166 |
-| throughput, TLS, fsync | 1,389,290 | 1,625,659 | 2,884,131 |
-| throughput, fsync, EBS | 262,423 | 225,477 | 282,642 |
+| latency, 1 × 1 (p50) | 193 µs | 240 µs | 84 µs |
+| throughput, 8 × 256 | 1,603,666 | 1,892,591 | 2,986,603 |
+| query throughput | 2,785,756 | 3,215,356 | 4,710,190 |
+| latency, fsync (p50) | 332 µs | 419 µs | 140 µs |
+| throughput, fsync | 1,517,143 | 1,777,559 | 2,703,773 |
+| throughput, TLS | 1,498,764 | 1,856,928 | 2,907,646 |
+| throughput, TLS, fsync | 1,440,639 | 1,737,857 | 2,734,061 |
+| throughput, fsync, EBS | 263,570 | 225,826 | 285,760 |
 
 On AWS c9gd.2xlarge (Graviton5): every run, nodes apart, each figure the median of three, the same
 runs as the first table's. The site's landing page shows these.
 
 | run | clients × in flight | msgs/s | p50 | p99 | p99.9 |
 |---|---|---:|---:|---:|---:|
-| latency | 1 × 1 | 14,011 | 69 µs | 87 µs | 90 µs |
-| throughput | 8 × 256 | 2,898,046 | 611 µs | 2.02 ms | 5.22 ms |
-| query latency | 1 × 1 | 14,472 | 67 µs | 84 µs | 87 µs |
-| query throughput | 8 × 256 | 4,714,893 | 426 µs | 666 µs | 797 µs |
-| latency, fsync | 1 × 1 | 7,587 | 128 µs | 157 µs | 163 µs |
-| throughput, fsync | 8 × 256 | 2,800,214 | 662 µs | 2.02 ms | 4.88 ms |
-| latency, TLS | 1 × 1 | 13,171 | 73 µs | 89 µs | 92 µs |
-| throughput, TLS | 8 × 256 | 2,847,166 | 635 µs | 2.05 ms | 5.62 ms |
-| query latency, TLS | 1 × 1 | 13,582 | 71 µs | 88 µs | 91 µs |
-| query throughput, TLS | 8 × 256 | 4,637,252 | 432 µs | 686 µs | 825 µs |
-| latency, TLS, fsync | 1 × 1 | 7,364 | 132 µs | 160 µs | 165 µs |
-| throughput, TLS, fsync | 8 × 256 | 2,884,131 | 642 µs | 2.06 ms | 4.82 ms |
+| latency | 1 × 1 | 11,740 | 84 µs | 93 µs | 99 µs |
+| throughput | 8 × 256 | 2,986,603 | 649 µs | 1.73 ms | 2.17 ms |
+| query latency | 1 × 1 | 12,224 | 81 µs | 90 µs | 95 µs |
+| query throughput | 8 × 256 | 4,710,190 | 426 µs | 665 µs | 795 µs |
+| latency, fsync | 1 × 1 | 7,072 | 140 µs | 159 µs | 166 µs |
+| throughput, fsync | 8 × 256 | 2,703,773 | 729 µs | 1.77 ms | 2.02 ms |
+| latency, TLS | 1 × 1 | 11,873 | 83 µs | 92 µs | 98 µs |
+| throughput, TLS | 8 × 256 | 2,907,646 | 667 µs | 1.75 ms | 2.24 ms |
+| query latency, TLS | 1 × 1 | 12,185 | 81 µs | 93 µs | 99 µs |
+| query throughput, TLS | 8 × 256 | 4,631,478 | 434 µs | 674 µs | 804 µs |
+| latency, TLS, fsync | 1 × 1 | 6,956 | 142 µs | 161 µs | 168 µs |
+| throughput, TLS, fsync | 8 × 256 | 2,734,061 | 705 µs | 1.81 ms | 2.11 ms |
 
 With moderation on, and neither pinned nor busy polling (at `c4d1f5f`, three runs), a query on its
 own took 130 µs (7,658 a second in each) and queries a second were 4,415,206; messages 2,717,578,
@@ -210,14 +210,14 @@ synced 2,502,024.
 
 Throughput, messages and queries a second, varies by a few per cent from one run to the next. A
 message on its own doesn't: it's a round trip over the network, client to leader and leader to
-follower, and that depends on where the placement group lands. On `c9gd` its p50 was 66 to 79 µs
-in the three runs, two zones (at `07ea8ba`, in three placements, 83 µs, 130 µs and 261 µs); on
-`c8id`, 227 µs at the median, with a long tail (p99 625 µs). The Mac's 53 µs (below)
+follower, and that depends on where the placement group lands. On `c9gd` its p50 was 74 to 85 µs
+in the three runs, three zones (at `07ea8ba`, in three placements, 83 µs, 130 µs and 261 µs); on
+`c8id`, 240 µs at the median, with a long tail (p99 740 µs). The Mac's 53 µs (below)
 is over loopback.
 
 A sync on the instances' NVMe drives takes about a tenth of a millisecond, where the Mac's
 `F_FULLFSYNC` took milliseconds: fsync costs a tenth of the throughput or less, where on the Mac
-it cost nine tenths. On `c9gd` it adds 60 µs to a message on its own, 128 µs against 69: the
+it cost nine tenths. On `c9gd` it adds 56 µs to a message on its own, 140 µs against 84: the
 leader's sync overlaps its round trip to a follower, but the follower's own sync is in it. On EBS,
 network storage, a sync is a round trip of its own, some milliseconds: throughput with fsync falls
 to a tenth, group commit still filling each sync. TLS costs a few per cent: its key exchange, now
@@ -228,16 +228,16 @@ its 8 vCPUs, as on the Mac (12 cores, below):
 
 | run, one machine | `c6id` | `c8id` | `c9gd` | Mac mini, M4 Pro |
 |---|---:|---:|---:|---:|
-| throughput, in memory | 241,868 | 346,112 | 398,131 | 549,478 |
-| latency, 1 × 1 (p50) | 48 µs | 48 µs | 29 µs | 53 µs |
-| throughput, 8 × 256 | 767,246 | 1,188,906 | 1,500,130 | 1,092,829 |
-| query throughput | 1,961,134 | 2,427,202 | 3,527,863 | 3,006,985 |
-| latency, fsync (p50) | 195 µs | 203 µs | 84 µs | 7.00 ms |
+| throughput, in memory | 199,884 | 299,622 | 352,665 | 549,478 |
+| latency, 1 × 1 (p50) | 53 µs | 49 µs | 30 µs | 53 µs |
+| throughput, 8 × 256 | 768,697 | 1,178,951 | 1,491,758 | 1,092,829 |
+| query throughput | 1,915,057 | 2,440,297 | 3,510,160 | 3,006,985 |
+| latency, fsync (p50) | 197 µs | 204 µs | 84 µs | 7.00 ms |
 
 The core alone, `in memory`, on one thread, follows each CPU's speed on one core: the newest Xeon
-does five sixths of Graviton5's, Ice Lake three fifths. Over TCP Graviton5 passes the Mac,
+does five sixths of Graviton5's, Ice Lake over half. Over TCP Graviton5 passes the Mac,
 Linux's loopback and wake-ups being cheaper than macOS's. With the clients on a machine of their
-own, every type's nodes go faster: Granite Rapids' half again, Ice Lake's and Graviton5's twice as
+own, every type's nodes go faster: Granite Rapids' three fifths again, Ice Lake's and Graviton5's twice as
 fast. Sharing
 one machine's CPUs, the nodes take smaller batches at a cost (see `MAX_BATCH_INPUTS` in
 `driver.rs`): at `c4d1f5f`, `c9gd` did a few per cent fewer messages a second on one machine than
