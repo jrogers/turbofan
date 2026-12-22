@@ -22,6 +22,9 @@ a patch version (0.1.1) doesn't.
   shared with the thread that writes it. The snapshot's bytes are the same.
 - The latency histograms are looked up once a batch, not three times an entry: with a Prometheus
   exporter, a leader's node task spends 24 ns an entry on them in a full batch, not 97.
+- Members snapshot in turn, spread over `snapshot_every_entries`, not all at the same entry, when
+  every node's disk was busy at once and commits waited for it. A node's first snapshot, or its
+  next after an operator's, may come sooner than that many entries.
 
 ### Fixed
 

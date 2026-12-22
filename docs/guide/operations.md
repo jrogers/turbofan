@@ -22,7 +22,7 @@ a restart, before restarting the next, before making a learner a voter.
 
 ## Snapshots
 
-Each node snapshots on its own every `snapshot_every_entries` entries. `snapshot` asks every node
+Each node snapshots on its own every `snapshot_every_entries` entries, not all at the same one. `snapshot` asks every node
 for one now, at the same index, and answers once a quorum has it durable:
 
 ```sh

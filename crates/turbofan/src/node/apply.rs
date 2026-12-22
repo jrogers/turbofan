@@ -42,6 +42,8 @@ impl<S: Service> Node<S> {
         if self.restoring.is_some() {
             return;
         }
+        let waiting = self.state.applied < self.raft.commit_index();
+        let mut due = if waiting { self.next_snapshot() } else { u64::MAX };
         while self.state.applied < self.raft.commit_index() {
             let index = self.state.applied + 1;
             let ours = self.raft.role() == Role::Leader && self.raft.term_at(index) == Some(self.raft.term());
@@ -62,9 +64,9 @@ impl<S: Service> Node<S> {
             self.apply_entry(index, &entry, ours);
             let wanted = matches!(entry, wire::Decoded::Snapshot(_));
             self.entry = payload;
-            let last = self.raft.snapshot_index().max(self.saving.unwrap_or(0));
-            if wanted || index >= last + self.config.snapshot_every_entries {
+            if wanted || index >= due {
                 self.take_snapshot();
+                due = self.next_snapshot();
             }
         }
         self.raft.on_applied(self.state.applied);

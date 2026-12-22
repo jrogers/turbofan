@@ -398,6 +398,21 @@ fn a_silent_session_times_out_and_a_keepalive_holds_it_open() {
     assert!(node.state.sessions.contains_key(&kept));
 }
 
+/// Members snapshot in turn, each every so many entries, and no later than that after its last,
+/// wherever that was (an operator's, say, at one index on them all).
+#[test]
+fn members_snapshot_in_turn() {
+    let turns = |last| [0, 1, 2].map(|position| snapshot_after(last, 90, position, 3));
+    assert_eq!(turns(0), [90, 60, 30]);
+    assert_eq!(
+        [(90, 0), (60, 1), (30, 2)].map(|(last, position)| snapshot_after(last, 90, position, 3)),
+        [180, 150, 120]
+    );
+    assert_eq!(turns(100), [180, 150, 120], "in turn again after one at the same index");
+    assert_eq!(snapshot_after(7, 1, 2, 3), 8, "every entry");
+    assert_eq!(snapshot_after(0, 90, 0, 0), 90, "no members known");
+}
+
 /// The next session timeout isn't looked for again each time a session is heard from: the deadline
 /// may be early, and the tick at it closes no one, and moves it on to when the quietest is due.
 #[test]

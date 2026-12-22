@@ -101,7 +101,9 @@ pub struct Config {
     pub raft: raft::Config,
     /// A session the leader hears nothing from for this long is closed.
     pub session_timeout: Duration,
-    /// Each node snapshots, and compacts its log, once this many entries follow its last snapshot.
+    /// Each node snapshots, and compacts its log, every this many entries, and by the time as many
+    /// follow its last snapshot. The members' turns are spread evenly over them, so that one's
+    /// disk, busy with its snapshot, isn't every one's.
     pub snapshot_every_entries: u64,
     /// How many of its snapshots each node keeps on disk, the newest: past 1, older ones for an
     /// operator to copy off the node, or restore from ([`crate::driver::restore`]). Each holds the
@@ -651,6 +653,14 @@ impl<S: Service> Node<S> {
         self.answer_snapshot_requests();
     }
 
+    /// The index this node next snapshots at.
+    fn next_snapshot(&self) -> u64 {
+        let last = self.raft.snapshot_index().max(self.saving.unwrap_or(0));
+        let members = self.raft.members();
+        let position = members.iter().position(|m| m.id == self.raft.id()).unwrap_or(0);
+        snapshot_after(last, self.config.snapshot_every_entries, position, members.len())
+    }
+
     /// Snapshots the state as applied so far, for the driver to write; or, while one is being
     /// written, once it's done.
     fn take_snapshot(&mut self) {
@@ -712,6 +722,13 @@ impl<S: Service> Node<S> {
         entry.encode_into(&mut self.scratch).expect("entries are within their limits");
         self.raft.propose(&self.scratch)
     }
+}
+
+/// Where the member at `position` of `members` snapshots after `last`: every `every` entries, as
+/// many before the first member's turn as its share of them.
+fn snapshot_after(last: u64, every: u64, position: usize, members: usize) -> u64 {
+    let ahead = every / crate::widen(members.max(1)) * crate::widen(position);
+    ((last + ahead) / every + 1) * every - ahead
 }
 
 /// An epoch no other cluster has: from the time, and the node naming it, so two learners

@@ -130,6 +130,32 @@ fn a_failover_loses_nothing_and_applies_nothing_twice() {
     assert_eq!(cluster.service(old).unwrap().messages, numbered(0, 20));
 }
 
+/// Nodes snapshot by themselves at entries spread apart, not all at one, and each at its own again
+/// after an operator's snapshot, at one entry on them all.
+#[test]
+fn nodes_snapshot_in_turn() {
+    let mut cluster = Builder::new(3).configure(|c| c.snapshot_every_entries = 30).build(|_| Tally::default());
+    let alice = cluster.connect(b"alice").unwrap();
+    let mut sent = 0;
+    let mut turns = |cluster: &mut Cluster<Tally>| {
+        for _ in 0..70 {
+            cluster.send(alice, *b"x").unwrap();
+            sent += 1;
+            assert!(cluster.run_until(Duration::from_secs(1), |c| applied_everywhere(c, sent)));
+            cluster.run_for(MS);
+        }
+        let turn = |id| cluster.metrics(id).unwrap().snapshot_index % 30;
+        cluster.ids().into_iter().map(turn).collect::<Vec<_>>()
+    };
+    assert_eq!(turns(&mut cluster), [0, 20, 10]);
+    assert!(cluster.take_snapshot());
+    // Followers hear it's committed with the next heartbeat.
+    cluster.run_for(100 * MS);
+    let at = cluster.ids().into_iter().map(|id| cluster.metrics(id).unwrap().snapshot_index);
+    assert_eq!(at.collect::<BTreeSet<_>>().len(), 1, "the operator's, at one entry");
+    assert_eq!(turns(&mut cluster), [0, 20, 10]);
+}
+
 /// A follower that crashed starts again from its snapshot and log, and one cut off while the
 /// leader compacted past it is sent the leader's snapshot: both end with the same state.
 #[test]
