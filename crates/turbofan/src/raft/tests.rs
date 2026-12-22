@@ -1275,6 +1275,39 @@ fn a_learner_takes_the_log_but_has_no_say() {
     assert_eq!(rafts[0].role(), Role::Follower);
 }
 
+/// A sole voter elects itself before its term is durable: what it sends its learner waits for
+/// that. Else, crashing first, it would lead the term again with another entry where the learner
+/// has the one it was sent. Once an entry of the term is durable, appends go at once.
+#[test]
+fn a_sole_voters_appends_wait_until_its_term_is_durable() {
+    let mut config = config(1, &[1, 2]);
+    config.members[1].learner = true;
+    let mut raft = Raft::new(config, Meta::default(), None, Entries::default(), 0);
+    raft.on_tick(raft.next_deadline());
+    assert_eq!((raft.role(), raft.term()), (Role::Leader, 1));
+    let elected = raft.take_outputs();
+    assert_eq!(elected.persist, [Persist::Meta(Meta { term: 1, vote: Some(NodeId(1)) })]);
+    assert!(elected.appends.is_empty());
+    let before = raft.log_end();
+
+    raft.propose(b"a");
+    let first = raft.take_outputs();
+    let end = raft.log_end();
+    assert!(first.appends.is_empty(), "its term isn't durable");
+    assert_eq!(first.sends.len(), 1, "it goes once it is");
+    // The batch before, durable, isn't known to be the one with the term: the log's end is as it was.
+    raft.on_persisted(before, raft.now);
+    raft.on_tick(raft.next_deadline());
+    let heartbeat = raft.take_outputs();
+    assert!(heartbeat.appends.is_empty());
+    assert_eq!(heartbeat.sends.len(), 1, "a heartbeat too");
+
+    raft.on_persisted(end, raft.now);
+    raft.propose(b"b");
+    let next = raft.take_outputs();
+    assert_eq!((next.appends.len(), next.sends.len()), (1, 0), "at once, now its term is durable");
+}
+
 /// A learner promoted, its leader silent an election timeout, leads a cluster of its own:
 /// itself, a voter, its log cut to its commit index. The tail past it, which its old cluster may
 /// never have committed (and may have committed other entries in place of), is dropped, not

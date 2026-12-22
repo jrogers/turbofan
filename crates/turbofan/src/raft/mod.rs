@@ -71,7 +71,9 @@
 //! A leader's `appends` are the exception: they go out at once, while `persist` is under way, so
 //! followers write the leader's new records while it does. The leader counts itself towards a
 //! commit only once they're durable, and its term was durable before it asked for votes. If it
-//! crashes first, it comes back a follower without them, and can't lead that term again.
+//! crashes first, it comes back a follower without them, and can't lead that term again. A sole
+//! voter asks no one, and leads before its term is durable: until it is, its appends to learners
+//! wait with `sends`. Else, crashing first, it could lead the term again with other entries.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -968,7 +970,17 @@ impl Raft {
         self.fetched.clear();
         self.fetched_chunks.clear();
         self.shared_append = None;
+        if self.sole_voter_undurable() {
+            self.out.sends.append(&mut self.out.appends);
+        }
         std::mem::take(&mut self.out)
+    }
+
+    /// Whether the cluster has one voter, whose term may not be durable: it elects itself without
+    /// asking for votes, which would have waited for that. Its term is persisted before any entry
+    /// of it, so an entry of it durable says it is.
+    fn sole_voter_undurable(&self) -> bool {
+        self.voters() == 1 && self.term_at(self.durable) != Some(self.meta.term)
     }
 }
 

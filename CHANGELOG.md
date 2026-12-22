@@ -16,6 +16,13 @@ a patch version (0.1.1) doesn't.
   A driver of the sans-IO core of its own drives what may change; changes to these modules are no
   longer listed as breaking.
 
+### Fixed
+
+- A cluster of one voter and learners: the voter, elected by its own vote alone, sent its first
+  entries before its term was durable. Crashing just then, it could lead the same term again with
+  other entries, and a learner that had the first ones kept them, its log no longer the voter's.
+  They now wait for the term.
+
 ## 0.14.3 (2026-12-04)
 
 ### Added

@@ -163,7 +163,9 @@ only then send to peers what that batch, and every one before it, gave. A vote o
 out ahead of the state it promises. A leader's appends are the exception: they go out at once, so
 followers write the records while the leader does. The leader counts itself towards a commit only
 once its own copy is durable: `on_persisted` takes the log's end as it was when the batch was
-taken, and counts it only if that entry is still there, not replaced by a new leader's since.
+taken, and counts it only if that entry is still there, not replaced by a new leader's since. A sole
+voter's appends to its learners wait too until its term is durable: it elects itself, asking for no
+votes, so its term may not be yet.
 With the log's `Fsync::Never` (`--no-fsync`), durable means written, to the OS: it survives the
 process, not the machine.
 
