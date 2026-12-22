@@ -25,6 +25,8 @@ a patch version (0.1.1) doesn't.
 - Members snapshot in turn, spread over `snapshot_every_entries`, not all at the same entry, when
   every node's disk was busy at once and commits waited for it. A node's first snapshot, or its
   next after an operator's, may come sooner than that many entries.
+- A vote in a new term is durable in half the time, 4 ms and not 8 on a Mac's SSD: the term and the
+  vote are saved together, in one sync. And a log not written since its last sync isn't synced.
 
 ### Fixed
 

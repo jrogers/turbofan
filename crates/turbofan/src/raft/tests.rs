@@ -294,7 +294,8 @@ fn a_vote_is_persisted_in_the_batch_that_grants_it() {
     codec::encode_frame(&request, &mut frame).unwrap();
     raft.on_message(NodeId(2), &decode(&frame), 200 * MS);
     let out = raft.take_outputs();
-    assert_eq!(out.persist.last(), Some(&Persist::Meta(Meta { term: 5, vote: Some(NodeId(2)) })));
+    let voted = Persist::Meta(Meta { term: 5, vote: Some(NodeId(2)) });
+    assert_eq!(out.persist, [voted], "the term and the vote in one write");
     let wire::Decoded::Vote(vote) = decode(&out.sends[0].1) else { panic!("not a vote") };
     assert_eq!((vote.term(), vote.granted()), (5, 1));
 

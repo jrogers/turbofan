@@ -116,7 +116,7 @@ impl Raft {
             self.truncate_from(self.commit + 1);
         }
         self.meta = Meta { term: self.meta.term + 1, vote: Some(self.config.id) };
-        self.out.persist.push(Persist::Meta(self.meta));
+        self.persist_meta();
         self.become_leader(self.now);
         self.propose_members(&[me]);
         true

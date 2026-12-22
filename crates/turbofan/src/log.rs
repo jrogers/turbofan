@@ -76,6 +76,9 @@ pub struct Log {
     doubt: bool,
     /// The index the next record must have.
     next_index: u64,
+    /// The segment being appended to was written or cut since it was last synced: else a sync, for
+    /// a vote or a compaction say, has nothing to wait on the disk for.
+    data_dirty: bool,
     /// A segment was created or removed since the directory was last synced.
     dir_dirty: bool,
     /// Simulated: the changes to the directory since it was last synced, as it would have been.
@@ -183,6 +186,7 @@ impl Log {
             flush: DriveFlush::for_dir(dir)?,
             doubt,
             next_index,
+            data_dirty: false,
             dir_dirty: false,
             changes: None,
             cursor: None,
@@ -287,6 +291,7 @@ impl Log {
 
     /// Writes `count` whole records, `bytes`, at the end of the current segment.
     fn write_run(&mut self, bytes: &[u8], count: u64) -> io::Result<()> {
+        self.data_dirty |= !bytes.is_empty();
         self.file.write_all(bytes)?;
         self.file_len += crate::widen(bytes.len());
         self.next_index += count;
@@ -371,9 +376,10 @@ impl Log {
     ///
     /// If syncing fails; what was appended since the last sync may then be lost.
     pub fn sync(&mut self) -> io::Result<()> {
-        if self.sync {
+        if self.sync && self.data_dirty {
             self.flush.sync_data(&self.file)?;
         }
+        self.data_dirty = false;
         if self.dir_dirty {
             self.sync_dir()?;
             self.dir_dirty = false;
@@ -455,6 +461,7 @@ impl Log {
             self.file = OpenOptions::new().write(true).open(&path)?;
             self.file.set_len(crate::widen(keep))?;
         }
+        self.data_dirty = true;
         self.file.seek(SeekFrom::End(0))?;
         self.file_len = crate::widen(keep);
         self.next_index = index;
@@ -528,7 +535,7 @@ impl Log {
         self.segments = vec![next_index];
         self.file_len = 0;
         self.next_index = next_index;
-        self.dir_dirty = true;
+        (self.data_dirty, self.dir_dirty) = (true, true);
         self.sync()
     }
 
@@ -687,6 +694,29 @@ mod tests {
         drop(log);
         let (log, found) = open(dir.path());
         assert_eq!((found, log.next_index()), (vec![1, 2, 3], 4));
+    }
+
+    /// A sync waits on the disk only once the log was written since the last, and always then.
+    #[test]
+    fn a_log_not_written_isnt_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = open(dir.path());
+        assert!(!log.data_dirty, "synced as it opened");
+        log.append(&[]).unwrap();
+        assert!(!log.data_dirty);
+        log.append(&test_records(1, 3)).unwrap();
+        assert!(log.data_dirty);
+        log.roll(4).unwrap();
+        log.append(&test_records(4, 2)).unwrap();
+        assert!(log.data_dirty, "the new segment too");
+        log.sync().unwrap();
+        assert!(!log.data_dirty);
+        // These sync what they change themselves.
+        log.truncate_from(5).unwrap();
+        log.reset(10).unwrap();
+        assert!(!log.data_dirty);
+        log.append(&test_records(10, 1)).unwrap();
+        assert!(log.data_dirty);
     }
 
     #[test]

@@ -29,7 +29,7 @@ impl Raft {
             }
             if granted && self.meta.vote.is_none() {
                 self.meta.vote = Some(from);
-                self.out.persist.push(Persist::Meta(self.meta));
+                self.persist_meta();
             }
             if granted {
                 self.reset_election(now);
@@ -98,7 +98,7 @@ impl Raft {
         self.role = Role::Candidate;
         self.forget_stop();
         self.meta = Meta { term: self.meta.term + 1, vote: Some(self.config.id) };
-        self.out.persist.push(Persist::Meta(self.meta));
+        self.persist_meta();
         // Only the voters' votes count: its own too, if it's one.
         self.votes = if self.is_voter(self.config.id) { vec![self.config.id] } else { Vec::new() };
         self.doubted = usize::from(self.doubt.is_some() && !self.votes.is_empty());
@@ -135,7 +135,7 @@ impl Raft {
         assert!(term >= self.meta.term);
         if term > self.meta.term {
             self.meta = Meta { term, vote: None };
-            self.out.persist.push(Persist::Meta(self.meta));
+            self.persist_meta();
             self.leader = None;
             self.forget_stop();
         }
@@ -152,6 +152,16 @@ impl Raft {
         self.role = Role::Follower;
         self.votes.clear();
         self.reset_election(now);
+    }
+
+    /// Has the term and vote persisted: in one write with those just before, not yet handed out, as
+    /// when it takes a candidate's term and votes for it, for each is a sync the vote waits for.
+    pub(super) fn persist_meta(&mut self) {
+        if let Some(Persist::Meta(last)) = self.out.persist.last_mut() {
+            *last = self.meta;
+        } else {
+            self.out.persist.push(Persist::Meta(self.meta));
+        }
     }
 
     /// A follower told to stop, but short of the snapshot it was to stop with, carries on in a
