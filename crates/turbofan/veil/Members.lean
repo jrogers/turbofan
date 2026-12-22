@@ -422,11 +422,10 @@ invariant [prev_greatest] elected L T0 ∧ tot.le T0 T ∧ T0 ≠ T → hasPrev 
 
 #gen_spec
 
--- Parked (#46): no counterexample, but cvc5 leaves some checks unknown within the timeout with
--- every invariant in hand (`#check_invariants`, about 50 minutes). Given only the invariants an
--- argument needs, and split into cases in Lean, they go through: the proofs below. What is left
--- is `MembersComplete.lean`'s lemma. `next_elected` to `prev_greatest` were checked alone at each
--- action (cvc5, seconds each).
+-- Parked (#46): `#check_invariants` (about 70 minutes, not run in the build) proves every check
+-- but the ones cvc5 leaves unknown within the timeout with every invariant in hand. Given only
+-- the invariants an argument needs, and split into cases in Lean, those go through: the proofs
+-- below. What is left is `MembersComplete.lean`'s lemma.
 prove_veil_invariant_goal ChangeMembers leader_had using wp by
   rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, h_entry_fun, -, -, -, h_entry_matching, -, -, -, -, -, -, h_acked_index, h_acked_elected, h_leader_acked, h_acked_prefix, -, h_cmt_acked, -, h_cfg_matching, -, h_born_at, -, -, h_cfg_from, h_has_commit, h_cmt_cfg, h_acked_held, h_vote_had, h_stale_fenced, h_leader_had, -, -, -, -, -, -, -⟩
   veil_intro_ho
@@ -523,6 +522,68 @@ prove_veil_invariant_goal BecomeLeader stale_fenced using wp by
   · simp [hT, hT2] at hel hel2 ⊢
     simpa using h_stale_fenced L T L2 T2 hel hel2 hle2 hne2
 
+
+-- cvc5 leaves these unknown within the timeout: split by hand, each case for it, the invariants it
+-- needs kept. At `Accept`, an ack by the acceptor or another; at `ChangeMembers`, of its term
+-- or another (whose configuration the change can't be).
+prove_veil_invariant_goal Accept acked_held using wp by
+  rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, -, -, h_entry_index, h_entry_term, h_entry_fun, -, -, -, h_entry_matching, -, -, h_log_src, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_held, -, -, h_leader_had, -, -, -, -, -, -, -⟩
+  intro x hx hle hm hmle e he
+  split_ifs with hc
+  · intro S T I hack hent
+    by_cases hS : i = S
+    · subst hS
+      smt_leaf
+    · smt_leaf
+  · intro S T I hack hent
+    by_cases hS : i = S
+    · subst hS
+      smt_leaf
+    · smt_leaf
+
+prove_veil_invariant_goal ChangeMembers acked_held using wp by
+  rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, h_acked_index, -, -, -, -, -, -, h_cfg_matching, -, -, -, -, -, -, -, h_acked_held, -, -, -, -, -, -, -, -, -, -⟩
+  intro hlead hle hne hK hadj hfresh n hcmt hcfgn ha1 ha2
+  intro S T I hack hent
+  by_cases hT : st.currentTerm i = T
+  · subst hT
+    clear ha1
+    smt_leaf
+  · have hc : ¬ c = st.cfgAt T (st.leaderLen T) := fun h => hfresh T _ h.symm
+    clear ha1 ha2
+    smt_leaf
+
+prove_veil_invariant_goal ChangeMembers stale_fenced using wp by
+  rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_stale_fenced, -, -, -, -, -, -, -, -⟩
+  intro hlead hle hne hK hadj hfresh n hcmt hcfgn ha1 ha2
+  intro L T L2 T2 hel hel2 hle2 hne2
+  by_cases hT : st.currentTerm i = T
+  · subst hT
+    clear ha2
+    smt_leaf
+  · have hc : ¬ c = st.cfgAt T (st.leaderLen T) := fun h => hfresh T _ h.symm
+    clear ha1 ha2
+    smt_leaf
+
+prove_veil_invariant_goal StartElection stale_fenced using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_stale_fenced, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+-- At `ClientRequest`, the new entry is dead if a later term has a leader: its term is fenced,
+-- and no one past it acked the new index.
+prove_veil_invariant_goal ClientRequest leader_had using wp by
+  rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_stale_fenced, h_leader_had, -, -, -, -, -, -, -⟩
+  intro hl hle hne hmin L T2 T I hel hle2 hne2 hent
+  by_cases hT : st.currentTerm i = T
+  · subst hT
+    by_cases hI : j = I
+    · subst hI
+      clear h_leader_had
+      smt_leaf
+    · clear h_stale_fenced
+      smt_leaf
+  · clear h_stale_fenced
+    smt_leaf
 
 -- `BecomeLeader`'s lemmas (its `assert`s). The first: an earlier leader not fenced is the last
 -- of all, so its log, like this one, has each entry committed before; their configurations are
@@ -653,11 +714,11 @@ prove_veil_invariant_goal BecomeLeader doesNotThrow using wp by
     clear h1 h_stale_fenced h_LeaderCompleteness hcomp h_next_elected h_next_least h_req_src h_leader_req
       h_leader_own h_prev_greatest h_elected_by_quorum h_req_last h_req_empty h_req_before h_elected_stood
       h_leader_had h2
-    revert nearP qa EP
-    unfold_cf
-    veil_intro_ho
-    veil_fol !
-    veil_smt
+    -- Split by how the configurations are near: cvc5's time on it whole varies widely.
+    rcases nearP with nearP | nearP | nearP
+    · revert nearP qa EP; unfold_cf; veil_intro_ho; veil_fol !; veil_smt
+    · revert nearP qa EP; unfold_cf; veil_intro_ho; veil_fol !; veil_smt
+    · revert nearP qa EP; unfold_cf; veil_intro_ho; veil_fol !; veil_smt
   · exfalso; apply h1
     intro T hL hle hne hnf
     obtain ⟨L, hL⟩ := hL
