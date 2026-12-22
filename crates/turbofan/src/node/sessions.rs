@@ -77,7 +77,7 @@ impl<S: Service> Node<S> {
         // One naming no epoch (an older client) may have reattached in this one since: as before.
         let earlier = epoch != 0 && epoch != self.state.epoch;
         let (applied_seq, last) = s.carried.filter(|_| earlier).unwrap_or((s.last_seq, s.next_egress - 1));
-        let replay: Vec<(u64, Vec<u8>)> = s.ring.iter().filter(|(seq, _)| *seq > last_egress_seq).cloned().collect();
+        let replay = s.ring.after(last_egress_seq);
         let epoch = self.state.epoch;
         self.send_client(conn, &wire::Opened { session: session.0, applied_seq, last_egress_seq: last, epoch });
         for (egress_seq, payload) in replay {
@@ -137,13 +137,13 @@ impl<S: Service> Node<S> {
         self.local.quiet_since = self.local.quietest();
     }
 
-    pub(super) fn egress(&mut self, session: SessionId, payload: Vec<u8>) {
+    pub(super) fn egress(&mut self, session: SessionId, payload: &[u8]) {
         let Some(s) = self.state.sessions.get_mut(&session) else { return };
         let egress_seq = s.next_egress;
         s.next_egress += 1;
         self.local.unacked.remove(&session);
         if let Some(&conn) = self.local.attached.get(&session) {
-            let message = wire::Egress { session: session.0, egress_seq, applied_seq: s.last_seq, payload: &payload };
+            let message = wire::Egress { session: session.0, egress_seq, applied_seq: s.last_seq, payload };
             let mut frame = Vec::new();
             codec::encode_frame(&message, &mut frame).expect("payloads are within their limit");
             self.sends.push((conn, frame));
@@ -157,7 +157,7 @@ impl<S: Service> Node<S> {
         while s.ring.len() >= ring {
             s.ring.pop_front();
         }
-        s.ring.push_back((egress_seq, payload));
+        s.ring.push_back(egress_seq, payload);
     }
 
     pub(super) fn redirect(&mut self, conn: ConnId) {

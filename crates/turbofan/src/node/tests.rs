@@ -217,11 +217,11 @@ fn a_ring_over_the_limit_is_cut_to_it() {
     let mut node = leader();
     let session = open(&mut node, 7, 0);
     let s = node.state.sessions.get_mut(&session).unwrap();
-    s.ring = (1..=2000).map(|seq| (seq, b"old".to_vec())).collect();
+    (1..=2000).for_each(|seq| s.ring.push_back(seq, b"old"));
     s.next_egress = 2001;
-    node.egress(session, b"new".to_vec());
+    node.egress(session, b"new");
     let ring = &node.state.sessions[&session].ring;
-    assert_eq!((ring.len(), ring.back().map(|(seq, _)| *seq)), (1024, Some(2001)));
+    assert_eq!((ring.len(), ring.after(0).last().map(|(seq, _)| *seq)), (1024, Some(2001)));
 }
 
 /// A message the service doesn't answer is acknowledged as soon as it's applied, not at the

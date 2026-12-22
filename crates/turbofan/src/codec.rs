@@ -18,7 +18,7 @@ pub const MAX_FRAME_BYTES: usize = 1 << 20;
 pub const MAX_PAYLOAD_BYTES: usize = 65536;
 /// Room made for a frame before it's encoded: enough for a client's message or a response with a
 /// payload of 64 bytes, in one allocation.
-const SMALL_FRAME_BYTES: usize = 128;
+pub(crate) const SMALL_FRAME_BYTES: usize = 128;
 /// The most records one `AppendEntries` carries, which bounds a follower's work per message.
 pub const MAX_ENTRIES_PER_APPEND: usize = 1024;
 /// `Hello.magic`.

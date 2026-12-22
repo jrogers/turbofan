@@ -36,14 +36,18 @@ use crate::wire::{self, CloseReason};
 mod admin;
 mod apply;
 mod queries;
+mod ring;
 mod service;
 mod sessions;
 mod state;
 
 pub use queries::MAX_WAITING_QUERY_BYTES;
+use ring::Ring;
 pub use service::{Ctx, Effect, PayloadTooLong, Service, SessionId};
+#[cfg(test)]
+use state::encode_state;
 pub(crate) use state::with_epoch;
-use state::{Session, State, decode_state, encode_state};
+use state::{Session, State, decode_state, freeze_state};
 
 /// A client connection's ID, which the driver assigns.
 pub type ConnId = u64;
@@ -660,10 +664,10 @@ impl<S: Service> Node<S> {
             return;
         }
         let term = self.raft.term_at(index).expect("the applied entry is in the log");
-        let head = encode_state(&self.state);
+        let head = freeze_state(&self.state);
         let service = self.service.snapshot();
         let writer: SnapshotWriter = Box::new(move |out| {
-            out.write_all(&head)?;
+            head.write_to(out)?;
             service(out)
         });
         self.saving = Some(index);

@@ -202,7 +202,7 @@ impl<S: Service> Node<S> {
         let opened = Session {
             last_seq: 0,
             next_egress: 1,
-            ring: VecDeque::new(),
+            ring: Ring::default(),
             principal: principal.to_vec(),
             carried: None,
         };
@@ -250,7 +250,7 @@ impl<S: Service> Node<S> {
                 replayed.push(effect.clone());
             }
             match effect {
-                Effect::Send(session, payload) => self.egress(session, payload),
+                Effect::Send(session, payload) => self.egress(session, &payload),
                 Effect::Schedule { id, at } => {
                     self.remove_timer(id);
                     self.state.timers.insert(id, at);

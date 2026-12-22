@@ -17,6 +17,9 @@ a patch version (0.1.1) doesn't.
   longer listed as breaking.
 - A leader no longer walks every session each turn of its loop for the next to time out, which
   with 10,000 sessions took 10 µs a turn: only once one may have.
+- Taking a snapshot no longer encodes the responses kept for every session on the node's task,
+  which held it up for 6 ms with 100 sessions of 8192 responses each, and 84 ms with 1,000: they're
+  shared with the thread that writes it. The snapshot's bytes are the same.
 
 ### Fixed
 

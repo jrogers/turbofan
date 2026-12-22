@@ -1,6 +1,8 @@
 //! The replicated state, the same on every node at the same applied index, and how a snapshot
 //! holds it.
 
+use std::sync::Arc;
+
 use super::*;
 
 #[derive(Debug, Default)]
@@ -9,7 +11,7 @@ pub(super) struct Session {
     pub(super) last_seq: u64,
     /// The `egress_seq` the next response gets.
     pub(super) next_egress: u64,
-    pub(super) ring: VecDeque<(u64, Vec<u8>)>,
+    pub(super) ring: Ring,
     /// Who opened it: only it may reattach.
     pub(super) principal: Vec<u8>,
     /// Carried over into the epoch from an earlier one: its last `client_seq` applied and its last
@@ -64,13 +66,44 @@ impl State {
     }
 }
 
-/// Encodes the replicated state, which a snapshot starts with: SBE messages, each framed as on
-/// the wire (`schema/cluster.xml` has their order). The service's state follows, to the end.
+/// The replicated state as of when [`freeze_state`] took it, for a snapshot to be written from on
+/// another thread.
+pub(super) struct FrozenState {
+    /// All but the sessions' rings.
+    bytes: Vec<u8>,
+    /// The rings' chunks, in order: where in `bytes` each goes, it, and where in it to start.
+    chunks: Vec<(usize, Arc<Vec<u8>>, usize)>,
+}
+
+impl FrozenState {
+    pub(super) fn write_to(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        let mut written = 0;
+        for (at, chunk, start) in &self.chunks {
+            out.write_all(&self.bytes[written..*at])?;
+            out.write_all(&chunk[*start..])?;
+            written = *at;
+        }
+        out.write_all(&self.bytes[written..])
+    }
+}
+
+/// [`freeze_state`]'s bytes, written at once.
 pub(super) fn encode_state(state: &State) -> Vec<u8> {
+    let mut out = Vec::new();
+    freeze_state(state).write_to(&mut out).expect("a Vec takes any write");
+    out
+}
+
+/// Encodes the replicated state, which a snapshot starts with: SBE messages, each framed as on
+/// the wire (`schema/cluster.xml` has their order). The service's state follows, to the end. The
+/// rings, nearly all of it, are shared, not copied: this is on the node's task.
+// ponytail: the timers and the outbox are encoded here, some 6 ns each: share them too if a
+// service with a million timers minds the pause.
+pub(super) fn freeze_state(state: &State) -> FrozenState {
     fn put(out: &mut Vec<u8>, message: &impl turbofan_sbe::Encode) {
         codec::encode_frame(message, out).expect("snapshot messages are within their limits");
     }
-    let mut out = Vec::new();
+    let (mut out, mut chunks) = (Vec::new(), Vec::new());
     let node = wire::NodeState {
         applied: state.applied,
         time: state.time,
@@ -95,9 +128,7 @@ pub(super) fn encode_state(state: &State) -> Vec<u8> {
             &mut out,
             &wire::SessionState { session, last_seq, next_egress, ring, carried_seq, carried_egress, principal },
         );
-        for (egress_seq, payload) in &s.ring {
-            put(&mut out, &wire::EgressState { egress_seq: *egress_seq, payload });
-        }
+        chunks.extend(s.ring.chunks().map(|(chunk, start)| (out.len(), Arc::clone(chunk), start)));
     }
     // By ID, for a node loading them to build its map whole.
     for (&id, &at) in &state.timers {
@@ -106,7 +137,7 @@ pub(super) fn encode_state(state: &State) -> Vec<u8> {
     for (&id, payload) in &state.outbox {
         put(&mut out, &wire::ProposalState { id, payload });
     }
-    out
+    FrozenState { bytes: out, chunks }
 }
 
 /// Reads what [`encode_state`] wrote, leaving `from` at the service's state.
@@ -146,14 +177,14 @@ pub(super) fn decode_state(from: &mut dyn Read) -> io::Result<State> {
         let mut session = Session {
             last_seq: s.last_seq(),
             next_egress: s.next_egress(),
-            ring: VecDeque::new(),
+            ring: Ring::default(),
             principal: s.principal().to_vec(),
             carried,
         };
         for _ in 0..s.ring() {
             let frame = read_message(from)?;
             let wire::Decoded::EgressState(e) = decoded(&frame)? else { return Err(bad("no EgressState")) };
-            session.ring.push_back((e.egress_seq(), e.payload().to_vec()));
+            session.ring.push_back(e.egress_seq(), e.payload());
         }
         state.sessions.insert(SessionId(s.session()), session);
     }
