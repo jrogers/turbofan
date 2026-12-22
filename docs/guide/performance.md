@@ -228,11 +228,11 @@ its 8 vCPUs, as on the Mac (12 cores, below):
 
 | run, one machine | `c6id` | `c8id` | `c9gd` | Mac mini, M4 Pro |
 |---|---:|---:|---:|---:|
-| throughput, in memory | 241,868 | 346,112 | 398,131 | 570,163 |
+| throughput, in memory | 241,868 | 346,112 | 398,131 | 549,478 |
 | latency, 1 × 1 (p50) | 48 µs | 48 µs | 29 µs | 53 µs |
-| throughput, 8 × 256 | 767,246 | 1,188,906 | 1,500,130 | 1,191,602 |
-| query throughput | 1,961,134 | 2,427,202 | 3,527,863 | 3,102,051 |
-| latency, fsync (p50) | 195 µs | 203 µs | 84 µs | 6.97 ms |
+| throughput, 8 × 256 | 767,246 | 1,188,906 | 1,500,130 | 1,092,829 |
+| query throughput | 1,961,134 | 2,427,202 | 3,527,863 | 3,006,985 |
+| latency, fsync (p50) | 195 µs | 203 µs | 84 µs | 7.00 ms |
 
 The core alone, `in memory`, on one thread, follows each CPU's speed on one core: the newest Xeon
 does five sixths of Graviton5's, Ice Lake three fifths. Over TCP Graviton5 passes the Mac,
@@ -249,26 +249,26 @@ twice the queries'.
 
 ### On a Mac
 
-On an Apple M4 Pro Mac mini: 12 cores, 24 GB, its internal SSD, macOS 27.2.1, Rust 1.98.1, at
-commit `e153391` (0.14.3), December 2026. Each figure is the median of three runs of 10 s,
+On an Apple M4 Pro Mac mini: 12 cores, 24 GB, its internal SSD, macOS 27.3.1, Rust 1.98.1, at
+commit `a03b0c1` (after 0.14.3), December 2026. Each figure is the median of three runs of 10 s,
 `--features tls`.
 
 | run | clients × in flight | msgs/s | p50 | p99 | p99.9 |
 |---|---|---:|---:|---:|---:|
-| latency, in memory | 1 × 1 | 463,668 | 2 µs | 2 µs | 2 µs |
-| throughput, in memory | 8 × 256 | 570,163 | 3.43 ms | 8.50 ms | 8.75 ms |
-| latency | 1 × 1 | 18,138 | 53 µs | 81 µs | 137 µs |
-| throughput | 8 × 256 | 1,191,602 | 819 µs | 8.07 ms | 12.44 ms |
-| query latency | 1 × 1 | 22,446 | 44 µs | 62 µs | 106 µs |
-| query throughput | 8 × 256 | 3,102,051 | 645 µs | 1.02 ms | 1.21 ms |
-| latency, fsync | 1 × 1 | 146 | 6.97 ms | 10.78 ms | 13.96 ms |
-| throughput, fsync | 8 × 256 | 135,440 | 14.75 ms | 29.71 ms | 41.51 ms |
-| latency, TLS | 1 × 1 | 16,731 | 58 µs | 85 µs | 144 µs |
-| throughput, TLS | 8 × 256 | 1,188,544 | 859 µs | 8.12 ms | 12.63 ms |
-| query latency, TLS | 1 × 1 | 23,217 | 42 µs | 62 µs | 119 µs |
-| query throughput, TLS | 8 × 256 | 2,945,988 | 681 µs | 1.06 ms | 1.24 ms |
-| latency, TLS, fsync | 1 × 1 | 136 | 7.02 ms | 10.78 ms | 15.05 ms |
-| throughput, TLS, fsync | 8 × 256 | 135,079 | 14.83 ms | 28.53 ms | 38.88 ms |
+| latency, in memory | 1 × 1 | 442,191 | 2 µs | 2 µs | 2 µs |
+| throughput, in memory | 8 × 256 | 549,478 | 3.50 ms | 7.57 ms | 7.77 ms |
+| latency | 1 × 1 | 18,179 | 53 µs | 79 µs | 137 µs |
+| throughput | 8 × 256 | 1,092,829 | 1.20 ms | 5.89 ms | 8.52 ms |
+| query latency | 1 × 1 | 22,523 | 44 µs | 61 µs | 107 µs |
+| query throughput | 8 × 256 | 3,006,985 | 666 µs | 1.05 ms | 1.24 ms |
+| latency, fsync | 1 × 1 | 143 | 7.00 ms | 8.98 ms | 14.04 ms |
+| throughput, fsync | 8 × 256 | 140,572 | 14.44 ms | 22.68 ms | 28.01 ms |
+| latency, TLS | 1 × 1 | 16,749 | 58 µs | 84 µs | 145 µs |
+| throughput, TLS | 8 × 256 | 1,075,217 | 1.20 ms | 5.65 ms | 7.70 ms |
+| query latency, TLS | 1 × 1 | 22,990 | 43 µs | 62 µs | 117 µs |
+| query throughput, TLS | 8 × 256 | 2,860,662 | 701 µs | 1.10 ms | 1.27 ms |
+| latency, TLS, fsync | 1 × 1 | 156 | 6.03 ms | 9.03 ms | 13.02 ms |
+| throughput, TLS, fsync | 8 × 256 | 138,900 | 14.56 ms | 22.39 ms | 29.30 ms |
 
 Without fsync, a message is committed in tens of microseconds, and no one task is busy: the
 throughput run is bound by its own window, 2,048 messages in flight over a round trip of about a
@@ -282,15 +282,26 @@ turn. Group commit is why throughput with fsync is still over 100,000 a
 second: each sync covers every message that arrived during the one before. A Linux server's NVMe
 drive syncs much faster (above); measure yours.
 
-A query skips the write, so one on its own takes four fifths of a message's time, and with many in
-flight they go more than twice as fast as messages: 3.1 million a second.
+Snapshots take a third of the throughput without fsync. Each node snapshots every 100,000 entries,
+about ten times a second here, and syncs it whatever `log_fsync` says: on macOS an `F_FULLFSYNC`,
+during which a plain write to any other file on the drive waits, up to tens of milliseconds. With
+snapshots off (at `a03b0c1`), 1.68 million a second at 8 × 256, p50 700 µs; its snapshots unsynced,
+1.63 million ([#52][52]). Since `cfbe53b` the nodes snapshot in turn, not at the same entry, so that
+one's disk, busy with its snapshot, isn't every one's. On one drive, as here, that's three flushes a
+round stalling every node's writes rather than one: 9% of the throughput (1.18 million a second
+before), p50 up from 1.0 ms to 1.2 ms, p99 down from 8.3 ms to 5.9 ms. Nodes on drives of their own
+wait only for their own.
 
-The core alone, the `in memory` runs: 463,668 messages a second one at a time, a commit through
-all three nodes in 2 µs at p50, and 570,163 a second at 8 × 256, on its one thread (openraft's
+A query skips the write, so one on its own takes four fifths of a message's time, and with many in
+flight they go more than twice as fast as messages: 3.0 million a second.
+
+The core alone, the `in memory` runs: 442,191 messages a second one at a time, a commit through
+all three nodes in 2 µs at p50, and 549,478 a second at 8 × 256, on its one thread (openraft's
 benchmark, on a Mac: 33,000 one at a time, 3.5 million with 4,096 clients on several). So without
 fsync, nearly all of a message's 53 µs on its own over TCP is the driver's and the loopback's,
 not the core's.
 
+[52]: https://github.com/jrogers/turbofan/issues/52
 [clients]: clients.md
 [operations]: operations.md
 [running]: running.md
