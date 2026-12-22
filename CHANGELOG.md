@@ -15,6 +15,8 @@ a patch version (0.1.1) doesn't.
   release. What a service needs of them is re-exported at the crate's root, and that's covered.
   A driver of the sans-IO core of its own drives what may change; changes to these modules are no
   longer listed as breaking.
+- A leader no longer walks every session each turn of its loop for the next to time out, which
+  with 10,000 sessions took 10 µs a turn: only once one may have.
 
 ### Fixed
 

@@ -71,7 +71,7 @@ impl<S: Service> Node<S> {
             self.local.conns.insert(old, None);
         }
         self.local.conns.insert(conn, Some(session));
-        self.local.activity.insert(session, self.now);
+        self.local.heard(session, self.now);
         // A client of an earlier epoch is told what the session had as this one began: if it saw
         // more, this cluster lacks some of it, and the client closes the session as diverged.
         // One naming no epoch (an older client) may have reattached in this one since: as before.
@@ -95,7 +95,7 @@ impl<S: Service> Node<S> {
     }
 
     pub(super) fn submit(&mut self, conn: ConnId, session: SessionId, client_seq: u64, payload: &[u8]) {
-        self.local.activity.insert(session, self.now);
+        self.local.heard(session, self.now);
         let last_seq = self.state.sessions[&session].last_seq;
         if client_seq <= last_seq {
             // A resend of something applied: tell the client so it stops resending.
@@ -126,11 +126,15 @@ impl<S: Service> Node<S> {
 
     pub(super) fn expire_sessions(&mut self, now: u64) {
         let timeout = raft::nanos(self.config.session_timeout);
+        if self.local.quiet_since.saturating_add(timeout) > now {
+            return;
+        }
         let expired: Vec<SessionId> =
             self.local.activity.iter().filter(|&(_, &at)| at + timeout <= now).map(|(&s, _)| s).collect();
         for session in expired {
             self.propose_close(session, CloseReason::Timeout);
         }
+        self.local.quiet_since = self.local.quietest();
     }
 
     pub(super) fn egress(&mut self, session: SessionId, payload: Vec<u8>) {

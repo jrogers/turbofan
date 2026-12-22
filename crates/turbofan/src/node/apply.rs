@@ -214,7 +214,7 @@ impl<S: Service> Node<S> {
             self.send_client(conn, &wire::Opened { session: session.0, applied_seq: 0, last_egress_seq: 0, epoch });
         }
         if self.local.was_leader {
-            self.local.activity.insert(session, self.now);
+            self.local.heard(session, self.now);
         }
         self.call(|service, ctx| service.on_session_open(ctx, session, principal));
     }

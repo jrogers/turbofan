@@ -28,7 +28,7 @@ pub(super) struct Waiting {
 impl<S: Service> Node<S> {
     /// A query from `session`, attached on `conn`.
     pub(super) fn query(&mut self, conn: ConnId, session: SessionId, query_id: u64, payload: &[u8]) {
-        self.local.activity.insert(session, self.now);
+        self.local.heard(session, self.now);
         let read = self.next_read;
         if self.local.query_bytes + payload.len() > MAX_WAITING_QUERY_BYTES || !self.raft.read_index(read) {
             self.refuse_query(conn, session, query_id, false);

@@ -213,6 +213,11 @@ struct Local {
     opening: BTreeMap<SessionId, ConnId>,
     /// When the leader last heard from each session.
     activity: BTreeMap<SessionId, u64>,
+    /// No later than any time in `activity`, but of sessions closing: found by a walk of them all
+    /// ([`Local::quietest`]) only once a session may have timed out, not each time the driver asks
+    /// for the next deadline, which is every turn. Sessions heard from since leave it early: the
+    /// tick it wakes the driver for finds the next.
+    quiet_since: u64,
     closing: BTreeSet<SessionId>,
     /// The highest `client_seq` proposed for each session this term.
     proposed: BTreeMap<SessionId, u64>,
@@ -244,6 +249,21 @@ struct Local {
     queries: BTreeMap<u64, queries::Waiting>,
     query_bytes: usize,
     answerable: VecDeque<(u64, u64)>,
+}
+
+impl Local {
+    /// `session` was heard from at `now`.
+    fn heard(&mut self, session: SessionId, now: u64) {
+        self.activity.insert(session, now);
+        self.quiet_since = self.quiet_since.min(now);
+    }
+
+    /// When the session silent the longest was last heard from, but for those closing: `u64::MAX`
+    /// for none.
+    fn quietest(&self) -> u64 {
+        let open = self.activity.iter().filter(|(s, _)| !self.closing.contains(s));
+        open.map(|(_, &at)| at).min().unwrap_or(u64::MAX)
+    }
 }
 
 /// A cluster member running service `S`.
@@ -513,7 +533,7 @@ impl<S: Service> Node<S> {
             }
             wire::Decoded::KeepAlive(m) => {
                 if let Some(session) = self.check_attached(conn, SessionId(m.session())) {
-                    self.local.activity.insert(session, now);
+                    self.local.heard(session, now);
                     let applied_seq = self.state.sessions[&session].last_seq;
                     self.send_client(conn, &wire::KeepAliveAck { applied_seq });
                 }
@@ -587,10 +607,8 @@ impl<S: Service> Node<S> {
             {
                 deadline = deadline.min(at);
             }
-            let quiet = self.local.activity.iter().filter(|(s, _)| !self.local.closing.contains(s)).map(|(_, &at)| at);
-            if let Some(at) = quiet.min() {
-                deadline = deadline.min(at + raft::nanos(self.config.session_timeout));
-            }
+            debug_assert!(self.local.quiet_since <= self.local.quietest(), "a session times out unnoticed");
+            deadline = deadline.min(self.local.quiet_since.saturating_add(raft::nanos(self.config.session_timeout)));
         }
         deadline
     }
@@ -657,6 +675,7 @@ impl<S: Service> Node<S> {
         self.local = Local { was_leader: true, ..Local::default() };
         // Every session gets a full timeout from now: the old leader's view of them is gone.
         self.local.activity = self.state.sessions.keys().map(|&s| (s, self.now)).collect();
+        self.local.quiet_since = self.now;
         self.propose(&wire::NewTerm { timestamp: self.now });
         // A new cluster's first leader names it. Another leader may too, before this applies: the
         // first applied counts.

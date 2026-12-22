@@ -398,6 +398,29 @@ fn a_silent_session_times_out_and_a_keepalive_holds_it_open() {
     assert!(node.state.sessions.contains_key(&kept));
 }
 
+/// The next session timeout isn't looked for again each time a session is heard from: the deadline
+/// may be early, and the tick at it closes no one, and moves it on to when the quietest is due.
+#[test]
+fn a_session_timeout_found_early_moves_on() {
+    let mut node = leader();
+    let sessions = [1, 2].map(|conn| open(&mut node, conn, 0));
+    let due = |node: &Node<Recorder>| node.local.quiet_since + TIMEOUT;
+    assert_eq!(due(&node), TIMEOUT);
+    for (conn, at) in [(1, TIMEOUT / 2), (2, TIMEOUT / 4)] {
+        let session = sessions[usize::try_from(conn).unwrap() - 1].0;
+        client(&mut node, conn, &wire::KeepAlive { session }, at);
+    }
+    assert_eq!(due(&node), TIMEOUT, "not looked for");
+    node.on_tick(TIMEOUT);
+    drive(&mut node);
+    assert_eq!(node.state.sessions.len(), 2, "both heard from since");
+    assert_eq!(due(&node), TIMEOUT / 4 + TIMEOUT, "the quietest's");
+    node.on_tick(TIMEOUT / 4 + TIMEOUT);
+    drive(&mut node);
+    assert_eq!(node.state.sessions.keys().collect::<Vec<_>>(), [&sessions[0]]);
+    assert_eq!(due(&node), TIMEOUT / 2 + TIMEOUT);
+}
+
 #[test]
 fn a_rescheduled_timer_fires_once_at_its_new_time_and_a_cancelled_one_never() {
     let mut node = leader();
