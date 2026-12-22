@@ -38,9 +38,10 @@
 //! no applied records in memory, per seed, so lagging followers and restarts read them back from
 //! disk.
 //!
-//! Seven nodes run, three or five of them the first members. An operator adds and removes
+//! Seven nodes run, three or five of them the first members (in some seeds, one). An operator adds and removes
 //! members now and then, between three and seven of them, the leader among those removed and
-//! removed ones among those added back, some as learners, the voters kept to three or more (in some seeds, two). And hands the leadership over now and then. The nodes
+//! removed ones among those added back, some as learners, the voters kept to three or more (in some seeds, two, or one:
+//! which elects itself, its power often lost as it writes the term it leads). And hands the leadership over now and then. The nodes
 //! start on an old version and are upgraded one by one, restarted on the new; the operator asks
 //! to activate the new version until it's let, which mustn't be while any member is old. Once the
 //! faults stop, it shuts the cluster down, and every member stops with the same snapshot; then
@@ -173,6 +174,7 @@ fn simulate() {
         assert!(covered.queries_answered > 0, "no query was answered");
         assert!(covered.deposed_queries > 0, "no query reached a deposed leader behind another node");
         assert!(covered.doubts_of_few > 0, "no node of fewer than three voters was in doubt");
+        assert!(covered.lone_terms_torn > 0, "no voter alone lost its power writing the term it led");
         assert!(covered.client_closes > 0, "no client closed its session");
         assert!(covered.service_closes > 0, "the service closed no session");
         assert!(covered.expiries > 0, "no session timed out");
@@ -227,6 +229,8 @@ struct Coverage {
     /// Doubts the operator ended of a node with fewer than three voters: one that needs a vote
     /// more than there are.
     doubts_of_few: u64,
+    /// Power losses of a voter alone with learners as it wrote the term it led.
+    lone_terms_torn: u64,
     /// Sessions closed by their clients, by the service, and timed out; and of those closed,
     /// ones with messages sent behind the close, never applied.
     client_closes: u64,
@@ -261,6 +265,7 @@ impl Coverage {
         self.queries_answered += other.queries_answered;
         self.deposed_queries += other.deposed_queries;
         self.doubts_of_few += other.doubts_of_few;
+        self.lone_terms_torn += other.lone_terms_torn;
         self.client_closes += other.client_closes;
         self.service_closes += other.service_closes;
         self.expiries += other.expiries;
@@ -470,9 +475,11 @@ enum Fault {
     ServiceClose,
     /// A client goes silent for longer than the session timeout, and finds its session gone.
     Expire,
+    /// As [`Fault::TwoVoters`], but one voter at least.
+    OneVoter,
 }
 
-const FAULTS: [Fault; 17] = [
+const FAULTS: [Fault; 18] = [
     Fault::Drop,
     Fault::Duplicate,
     Fault::Late,
@@ -490,6 +497,7 @@ const FAULTS: [Fault; 17] = [
     Fault::ClientClose,
     Fault::ServiceClose,
     Fault::Expire,
+    Fault::OneVoter,
 ];
 
 /// The faults a seed has on, as bits by [`Fault`]: every one in a quarter of the seeds, else each
@@ -1239,10 +1247,18 @@ fn new_client(c: usize, again: bool) -> SimClient {
     }
 }
 
+/// How many first members a seed has: three or five, or one, half the time where one voter is let,
+/// which changes of members alone seldom get to.
+fn first_members(seed: u64, rng: &mut Rng) -> u8 {
+    let n = if rng.one_in(2) { 3 } else { 5 };
+    let one = swarm(seed) & 1 << Fault::OneVoter as u32 != 0 && rng.one_in(2);
+    if one { 1 } else { n }
+}
+
 impl Sim {
     fn new(seed: u64) -> Self {
         let mut rng = Rng(seed);
-        let n: u8 = if rng.one_in(2) { 3 } else { 5 };
+        let n = first_members(seed, &mut rng);
         let window = [0, 2048, usize::MAX][usize::try_from(rng.below(3)).unwrap()];
         let chunk = if rng.one_in(2) { 4096 } else { MAX_READ_BYTES };
         let segment_bytes = if rng.one_in(4) { MAX_SEGMENT_BYTES } else { 4096 << rng.below(4) };
@@ -1499,9 +1515,11 @@ impl Sim {
         let others: Vec<NodeId> = self.members.iter().copied().filter(|id| !members.contains(id)).collect();
         let voters = members.len() - learners.len();
         let request_id = self.rng.next() & !ROLE_REQUEST;
-        // Two voters lose nothing safely: not while a disk is damaged, as one of them may be.
-        let floor = if self.has(Fault::TwoVoters) && !self.damaged() { 2 } else { 3 };
-        if self.rng.one_in(3) && (!learners.is_empty() || voters > floor) {
+        // Fewer lose nothing safely: not while a disk is damaged, as one of them may be.
+        let floor = if self.damaged() { 3 } else { self.least_voters() };
+        // A voter alone mostly stays so, gaining and losing learners.
+        let alone = voters == 1 && !self.rng.one_in(4);
+        if !alone && self.rng.one_in(3) && (!learners.is_empty() || voters > floor) {
             let (id, learner) =
                 if learners.is_empty() { (self.rng.pick(&members), true) } else { (self.rng.pick(&learners), false) };
             let request_id = request_id | ROLE_REQUEST;
@@ -1509,11 +1527,22 @@ impl Sim {
         } else if members.len() < MAX_MEMBERS && (voters <= floor || self.rng.one_in(2)) {
             let m = member(self.rng.pick(&others));
             let (peer, client, admin) = (m.peer.as_bytes(), m.client.as_bytes(), m.admin.as_bytes());
-            let learner = u8::from(self.rng.one_in(3));
+            let learner = u8::from(alone || self.rng.one_in(3));
             self.admin(&turbofan::wire::AddMember { request_id, id: m.id.0, learner, peer, client, admin });
         } else {
             let id = self.rng.pick(if voters <= floor { &learners } else { &members });
             self.admin(&turbofan::wire::RemoveMember { request_id, id: id.0 });
+        }
+    }
+
+    /// The fewest voters changes of members leave, with no disk damaged.
+    fn least_voters(&self) -> usize {
+        if self.has(Fault::OneVoter) {
+            1
+        } else if self.has(Fault::TwoVoters) {
+            2
+        } else {
+            3
         }
     }
 
@@ -1633,8 +1662,11 @@ impl Sim {
             self.schedule(after, Event::Saved { id, incarnation, save });
         }
         if let Some(batches) = taken.write {
-            // Mostly quick; now and then the disk is slow.
-            let after = if self.fault(Fault::SlowDisk) && self.rng.one_in(40) {
+            // Mostly quick; now and then the disk is slow. Often as a voter alone writes the term it
+            // already leads, for a learner to catch up with it meanwhile.
+            let elects = self.fault(Fault::OneVoter) && batches.iter().any(|b| self.elects_alone(id, b));
+            let slow = if elects { self.rng.one_in(2) } else { self.fault(Fault::SlowDisk) && self.rng.one_in(40) };
+            let after = if slow {
                 self.stalls += 1;
                 5 * MS + self.rng.below(300 * MS)
             } else {
@@ -1666,10 +1698,13 @@ impl Sim {
             // most harm.
             let resets =
                 batches[i].persist.iter().any(|op| matches!(op, Persist::InstallSnapshot { replace_log: true, .. }));
+            // And while a voter alone writes the term it already leads: learners mustn't have heard.
+            let elects = self.elects_alone(id, &batches[i]);
             if self.fault(Fault::Power)
                 && !batches[i].persist.is_empty()
-                && self.rng.one_in(if resets { 3 } else { 500 })
+                && self.rng.one_in(if resets || elects { 3 } else { 500 })
             {
+                self.covered.lone_terms_torn += u64::from(elects);
                 // Power lost: what it hadn't written yet, it's writing as it crashes.
                 self.nodes.get_mut(&id).unwrap().writing = batches.split_off(i);
                 self.crash(id, true);
@@ -1713,6 +1748,14 @@ impl Sim {
             self.send_peer(id, to, frame);
         }
         self.flush(id);
+    }
+
+    /// Whether node `id` leads as the only voter, with learners, and `batch` has its term.
+    fn elects_alone(&self, id: NodeId, batch: &Batch) -> bool {
+        let raft = self.nodes[&id].node.as_ref().unwrap().raft();
+        let voters = raft.members().iter().filter(|m| !m.learner).count();
+        let term = batch.persist.iter().any(|op| matches!(op, Persist::Meta(_)));
+        term && raft.role() == Role::Leader && voters == 1 && raft.members().len() > 1
     }
 
     /// A node that stopped is taken down, once its writes are done; otherwise its next tick is
@@ -2686,8 +2729,8 @@ impl Sim {
         self.schedule(after, Event::Rot);
         // One node's disk damaged at a time, and of three voters or more: two of three lost at
         // once would lose what only they had, past what Raft tolerates. Of four, where changes
-        // of members leave two: one under way may yet take a voter away.
-        let least = if self.has(Fault::TwoVoters) { 4 } else { 3 };
+        // of members leave fewer: one under way may yet take a voter away.
+        let least = if self.least_voters() < 3 { 4 } else { 3 };
         let Some(members) = self.final_members().filter(|_| self.final_voters() >= least) else { return };
         let damaged = self.damaged();
         // A snapshot, or a record of the log.
