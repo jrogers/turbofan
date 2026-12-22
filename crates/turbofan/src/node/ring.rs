@@ -114,4 +114,16 @@ mod tests {
         ring.pop_front();
         assert_eq!(ring.len(), 0, "none to drop");
     }
+
+    /// A chunk is filled to its limit and no further: what's copied when a snapshot shares it.
+    #[test]
+    fn a_chunk_is_filled_to_its_limit() {
+        for (over, chunks) in [(0, 1), (1, 2)] {
+            let mut ring = Ring::default();
+            ring.push_back(1, &[7; 100]);
+            let used = ring.chunks[0].len();
+            ring.push_back(2, &vec![7; MAX_CHUNK_BYTES - used - codec::SMALL_FRAME_BYTES + over]);
+            assert_eq!(ring.chunks.len(), chunks, "{over} bytes over");
+        }
+    }
 }

@@ -719,6 +719,21 @@ mod tests {
         assert!(log.data_dirty);
     }
 
+    /// The disk itself isn't asked to sync a log not written: a pipe, which can't be synced,
+    /// stands in for the segment, so asking fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_sync_with_nothing_written_leaves_the_disk_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = open(dir.path());
+        log.sync().unwrap();
+        let (_reader, writer) = io::pipe().unwrap();
+        log.file = File::from(std::os::fd::OwnedFd::from(writer));
+        log.sync().unwrap();
+        log.append(&test_records(1, 1)).unwrap();
+        log.sync().unwrap_err();
+    }
+
     #[test]
     fn a_reset_log_continues_from_the_snapshot() {
         let dir = tempfile::tempdir().unwrap();
