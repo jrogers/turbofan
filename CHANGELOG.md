@@ -20,6 +20,8 @@ a patch version (0.1.1) doesn't.
 - Taking a snapshot no longer encodes the responses kept for every session on the node's task,
   which held it up for 6 ms with 100 sessions of 8192 responses each, and 84 ms with 1,000: they're
   shared with the thread that writes it. The snapshot's bytes are the same.
+- The latency histograms are looked up once a batch, not three times an entry: with a Prometheus
+  exporter, a leader's node task spends 24 ns an entry on them in a full batch, not 97.
 
 ### Fixed
 

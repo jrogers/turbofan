@@ -62,7 +62,7 @@ const MS: u64 = 1_000_000;
 /// only a wide margin means anything.
 const REGRESSION_PERCENT: u64 = 70;
 
-/// The stages' histograms, as `metrics::record_latency` names them: persisted, committed, applied.
+/// The stages' histograms, as `metrics::record_latencies` names them: persisted, committed, applied.
 const STAGES: [&str; 3] =
     ["turbofan_persist_latency_seconds", "turbofan_commit_latency_seconds", "turbofan_apply_latency_seconds"];
 

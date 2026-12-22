@@ -739,9 +739,7 @@ impl<S: Service + 'static> Core<S> {
     fn flush(&mut self) {
         let taken = self.pipeline.take(&mut self.node);
         self.hello.epoch.store(self.node.epoch(), Ordering::Relaxed);
-        for &(stage, ns) in &taken.latencies {
-            metrics::record_latency(stage, ns);
-        }
+        metrics::record_latencies(&taken.latencies);
         for &election in &taken.elections {
             self.faults.report(Fault::Election(election));
         }
