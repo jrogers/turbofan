@@ -27,7 +27,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Seeds from the run's ID, new each run. Stops at the first failure, which prints
       # SIM_SEED=<n>: replay it locally with `SIM_SEED=<n> cargo test -p turbofan --release
@@ -54,7 +53,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Soak
         shell: bash

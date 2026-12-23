@@ -9,7 +9,7 @@ updates:
       actions:
         patterns: ["*"]
     ignore:
-      # Its refs name toolchains, not releases: @stable moves by itself.
+      # Its refs name toolchains, not releases: @nightly moves by itself.
       - dependency-name: dtolnay/rust-toolchain
 
   # The workspace, and the fuzz crate, which has its own Cargo.lock outside it.

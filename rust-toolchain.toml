@@ -1,0 +1,5 @@
+# The oldest Rust supported, Cargo.toml's `rust-version`: built and checked with, so it holds.
+# Raise both together. Nightly tools ask for theirs (`cargo +nightly`).
+[toolchain]
+channel = "1.94"
+components = ["rustfmt", "clippy"]

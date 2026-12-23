@@ -555,7 +555,7 @@ impl Reader {
                 let e = self.enums.iter().find(|e| e.name == name).expect("declared enums are recorded");
                 let presence = presence.unwrap_or(Presence::Required);
                 let constant = match value_ref {
-                    Some(r) if !r.split_once('.').is_some_and(|(e, _)| e == name) => {
+                    Some(r) if r.split_once('.').is_none_or(|(e, _)| e != name) => {
                         return Err(Error(format!("valueRef {r} isn't a value of {name}")));
                     }
                     Some(r) => Some(self.value_ref(r)?.0),

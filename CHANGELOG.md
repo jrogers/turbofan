@@ -8,6 +8,7 @@ a patch version (0.1.1) doesn't.
 
 ### Changed
 
+- The oldest Rust supported is 1.94, not 1.89.
 - What semver covers, for 1.0 (#28): the API the docs show, with the `tls` and `testing` features;
   `testing`'s in-memory cluster no longer "may change before 1.0". Not the core and its storage
   (`raft`, `node`, `log`, `meta`, `pipeline`, `snapshot`, `codec`, `wire`): public for the

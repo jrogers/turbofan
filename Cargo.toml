@@ -7,7 +7,7 @@ version = "0.14.3"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/jrogers/turbofan"
-rust-version = "1.89"
+rust-version = "1.94"
 
 [workspace.lints.rust]
 # Deny rather than forbid, so a reviewed exception can `#[allow]` it locally with a reason.
