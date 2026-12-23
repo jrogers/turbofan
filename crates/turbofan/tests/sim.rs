@@ -3070,12 +3070,19 @@ impl Sim {
 
     /// Election safety: at most one leader per term, ever. Leader completeness: a new leader's
     /// log holds every entry committed in an earlier term. (Not one committed in a later term: a
-    /// vote delivered late can elect a leader of a term the cluster has moved past.)
+    /// vote delivered late can elect a leader of a term the cluster has moved past.) A voter alone
+    /// leads before its term is durable, and counts only once it is: till then no one has heard, and
+    /// if it crashes, another may lead that term (a nightly simulation's seed 513130553050615).
     fn check(&mut self) {
         for (&id, sim_node) in &self.nodes {
             let Some(node) = &sim_node.node else { continue };
             let raft = node.raft();
-            if raft.role() == Role::Leader {
+            let durable = sim_node.disk.meta.term == raft.term();
+            if raft.role() == Role::Leader && !durable {
+                let voters = raft.members().iter().filter(|m| !m.learner).count();
+                assert_eq!(voters, 1, "seed {}: {id} leads term {}, not durable", self.seed, raft.term());
+            }
+            if raft.role() == Role::Leader && durable {
                 let new = !self.leaders.contains_key(&raft.term());
                 let leader = *self.leaders.entry(raft.term()).or_insert(id);
                 assert_eq!(leader, id, "seed {}: two leaders in term {}", self.seed, raft.term());
