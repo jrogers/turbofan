@@ -15,7 +15,8 @@ pub struct Entries {
     pub(super) window_first: u64,
     pub(super) records: VecDeque<Vec<u8>>,
     /// How many of `records`, at the front, [`Entries::trim_to`] dropped from the log and are still
-    /// to be freed: a few at a time, by [`Entries::free_trimmed`], or as room is wanted for others.
+    /// to be freed: a few at a time, by [`Entries::free_trimmed`], as others are appended
+    /// ([`MAX_FREED_AN_APPEND`]) and over the turns.
     trimmed: usize,
     /// Of all of `records`, those trimmed too.
     pub(super) bytes: usize,
@@ -118,6 +119,7 @@ impl Entries {
                 .collect();
             self.configs.push((record.index, members));
         }
+        self.free_trimmed(MAX_FREED_AN_APPEND);
         self.bytes += bytes.len();
         self.records.push_back(bytes);
         self.records.back().expect("just pushed")

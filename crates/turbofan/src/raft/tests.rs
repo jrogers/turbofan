@@ -2072,9 +2072,10 @@ fn trimmed_records_are_freed_later_and_out_of_the_log_at_once() {
     assert_eq!((indices(&log), log.last(), log.bytes), (vec![6, 7], 7, 7 * size));
     log.push(Record { term: 2, index: 8, payload: b"x" });
     assert_eq!((indices(&log), log.last(), log.term_at(8)), (vec![6, 7, 8], 8, Some(2)));
+    assert_eq!(log.bytes, 6 * size, "two freed for the one appended");
 
-    log.free_trimmed(2);
-    assert_eq!((indices(&log), log.bytes), (vec![6, 7, 8], 6 * size), "no more than asked");
+    log.free_trimmed(1);
+    assert_eq!((indices(&log), log.bytes), (vec![6, 7, 8], 5 * size), "no more than asked");
     log.evict(8, 4 * size);
     assert_eq!((indices(&log), log.bytes), (vec![6, 7, 8], 4 * size), "those trimmed first");
     log.evict(8, 2 * size);

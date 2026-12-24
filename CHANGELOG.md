@@ -9,7 +9,7 @@ a patch version (0.1.1) doesn't.
 ### Changed
 
 - A snapshot no longer holds the node up while the log it covers is freed, up to 64 MiB of small
-  records (`log_window_bytes`) at once: they're freed a few at a time, over the turns after it.
+  records (`log_window_bytes`) at once: they're freed a few at a time, as others are appended.
 
 ## 0.15.0 (2026-12-24)
 

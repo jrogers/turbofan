@@ -158,9 +158,14 @@ pub const MAX_READ_BYTES: usize = MAX_APPEND_BYTES;
 const _: () = assert!(MAX_APPEND_BYTES < codec::MAX_FRAME_BYTES - 1024);
 const _: () = assert!(MAX_IN_FLIGHT >= crate::widen(MAX_ENTRIES_PER_APPEND));
 
-/// How many records dropped from the log are freed each time the outputs are taken: under a microsecond
-/// of work, where a snapshot drops hundreds of thousands. Should they be dropped faster than
-/// that, [`Config::log_window_bytes`] still bounds what's held.
+/// How many records dropped from the log are freed for each one appended: more than one, so that what
+/// a snapshot drops, hundreds of thousands, is gone well before the next, however busy the node.
+/// Freed by the turn alone, they piled up to [`Config::log_window_bytes`] under full load.
+const MAX_FREED_AN_APPEND: usize = 2;
+const _: () = assert!(MAX_FREED_AN_APPEND > 1, "freed faster than appended");
+
+/// And how many each time the outputs are taken, for a node with nothing to append: under a
+/// microsecond of work.
 const MAX_FREED_A_TURN: usize = 32;
 
 /// The longest timeout a configuration may give: far beyond any sensible one, and far enough
