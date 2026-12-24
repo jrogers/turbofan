@@ -158,6 +158,11 @@ pub const MAX_READ_BYTES: usize = MAX_APPEND_BYTES;
 const _: () = assert!(MAX_APPEND_BYTES < codec::MAX_FRAME_BYTES - 1024);
 const _: () = assert!(MAX_IN_FLIGHT >= crate::widen(MAX_ENTRIES_PER_APPEND));
 
+/// How many records dropped from the log are freed each time the outputs are taken: under a microsecond
+/// of work, where a snapshot drops hundreds of thousands. Should they be dropped faster than
+/// that, [`Config::log_window_bytes`] still bounds what's held.
+const MAX_FREED_A_TURN: usize = 32;
+
 /// The longest timeout a configuration may give: far beyond any sensible one, and far enough
 /// under `u64::MAX` nanoseconds that the cluster's clock plus one can't overflow.
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -970,6 +975,7 @@ impl Raft {
         self.fetched.clear();
         self.fetched_chunks.clear();
         self.shared_append = None;
+        self.log.free_trimmed(MAX_FREED_A_TURN);
         if self.sole_voter_undurable() {
             self.out.sends.append(&mut self.out.appends);
         }

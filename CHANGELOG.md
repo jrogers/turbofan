@@ -4,6 +4,13 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
+## Unreleased
+
+### Changed
+
+- A snapshot no longer holds the node up while the log it covers is freed, up to 64 MiB of small
+  records (`log_window_bytes`) at once: they're freed a few at a time, over the turns after it.
+
 ## 0.15.0 (2026-12-24)
 
 ### Changed

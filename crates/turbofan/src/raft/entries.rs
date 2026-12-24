@@ -10,9 +10,14 @@ pub struct Entries {
     pub(super) first: u64,
     /// Where each run of entries of one term starts, and its term; empty for an empty log.
     pub(super) terms: Vec<(u64, u64)>,
-    /// The index of `records[0]`; the records run to the last entry.
+    /// The index of the first record in memory that's still the log's, `records[trimmed]`; the
+    /// records run to the last entry.
     pub(super) window_first: u64,
     pub(super) records: VecDeque<Vec<u8>>,
+    /// How many of `records`, at the front, [`Entries::trim_to`] dropped from the log and are still
+    /// to be freed: a few at a time, by [`Entries::free_trimmed`], or as room is wanted for others.
+    trimmed: usize,
+    /// Of all of `records`, those trimmed too.
     pub(super) bytes: usize,
     /// The `Members` entries, by index.
     pub(super) configs: Vec<(u64, Vec<Member>)>,
@@ -29,7 +34,7 @@ impl Default for Entries {
 impl Entries {
     pub(super) fn starting_at(first: u64) -> Self {
         let (terms, records, configs) = (Vec::new(), VecDeque::new(), Vec::new());
-        Self { first, terms, window_first: first, records, bytes: 0, configs, doubt: false }
+        Self { first, terms, window_first: first, records, trimmed: 0, bytes: 0, configs, doubt: false }
     }
 
     /// The log on disk dropped a damaged tail on restart ([`crate::log::Log::in_doubt`]), which
@@ -67,7 +72,7 @@ impl Entries {
     }
 
     pub(super) fn last(&self) -> u64 {
-        self.window_first + crate::widen(self.records.len()) - 1
+        self.window_first + crate::widen(self.records.len() - self.trimmed) - 1
     }
 
     /// Which of `terms` holds `index`, which is in the log.
@@ -83,7 +88,7 @@ impl Entries {
 
     pub(super) fn record(&self, index: u64) -> Option<&[u8]> {
         let i = usize::try_from(index.checked_sub(self.window_first)?).ok()?;
-        self.records.get(i).map(Vec::as_slice)
+        self.records.get(self.trimmed + i).map(Vec::as_slice)
     }
 
     /// Appends `record`, returning its bytes as stored and shipped.
@@ -122,7 +127,7 @@ impl Entries {
     pub(super) fn truncate_from(&mut self, index: u64) {
         assert!(index >= self.first);
         let keep = usize::try_from(index.saturating_sub(self.window_first)).expect("in the log");
-        for record in self.records.drain(keep.min(self.records.len())..) {
+        for record in self.records.drain((self.trimmed + keep).min(self.records.len())..) {
             self.bytes -= record.len();
         }
         self.window_first = self.window_first.min(index);
@@ -130,15 +135,14 @@ impl Entries {
         self.configs.retain(|&(at, _)| at < index);
     }
 
-    /// Drops the entries up to `index`, which a snapshot covers.
+    /// Drops the entries up to `index`, which a snapshot covers. Their records are freed later:
+    /// hundreds of thousands at once held the node up for milliseconds, at every snapshot.
     pub(super) fn trim_to(&mut self, index: u64) {
         if index < self.first {
             return;
         }
         let drop = usize::try_from((index + 1).saturating_sub(self.window_first)).expect("in the log");
-        for record in self.records.drain(..drop.min(self.records.len())) {
-            self.bytes -= record.len();
-        }
+        self.trimmed = (self.trimmed + drop).min(self.records.len());
         self.window_first = self.window_first.max(index + 1);
         self.first = index + 1;
         self.configs.retain(|&(at, _)| at > index);
@@ -161,12 +165,25 @@ impl Entries {
     }
 
     /// Lets the records up to `index` leave memory, oldest first, while there are more than
-    /// `max_bytes`.
+    /// `max_bytes`: those trimmed go before any of the log's.
     pub(super) fn evict(&mut self, index: u64, max_bytes: usize) {
-        while self.bytes > max_bytes && self.window_first <= index {
-            let record = self.records.pop_front().expect("the window holds index");
+        while self.bytes > max_bytes && (self.trimmed > 0 || self.window_first <= index) {
+            if self.trimmed > 0 {
+                self.free_trimmed(1);
+            } else {
+                let record = self.records.pop_front().expect("the window holds index");
+                self.bytes -= record.len();
+                self.window_first += 1;
+            }
+        }
+    }
+
+    /// Frees up to `max` of the records [`Entries::trim_to`] dropped.
+    pub(super) fn free_trimmed(&mut self, max: usize) {
+        for _ in 0..max.min(self.trimmed) {
+            let record = self.records.pop_front().expect("those trimmed are at the front");
             self.bytes -= record.len();
-            self.window_first += 1;
+            self.trimmed -= 1;
         }
     }
 }

@@ -2054,6 +2054,67 @@ fn a_trimmed_log_keeps_the_terms_of_what_is_left() {
     assert!(log.terms.is_empty());
 }
 
+/// Records trimmed and not yet freed are no longer the log's, whatever is done to it meanwhile:
+/// what's left reads, truncates and grows as if they were gone. They count towards what's held, and
+/// go before any of the log's own.
+#[test]
+fn trimmed_records_are_freed_later_and_out_of_the_log_at_once() {
+    let mut log = entries(&[1; 8]);
+    let size = log.bytes / 8;
+    log.trim_to(5);
+    assert_eq!((log.records.len(), log.bytes), (8, 8 * size), "none freed yet");
+    let indices = |log: &Entries| -> Vec<u64> {
+        (0..12).filter_map(|i| log.record(i).map(|r| Record::decode_trusted(r).0.index)).collect()
+    };
+    assert_eq!((indices(&log), log.last()), (vec![6, 7, 8], 8));
+
+    log.truncate_from(8);
+    assert_eq!((indices(&log), log.last(), log.bytes), (vec![6, 7], 7, 7 * size));
+    log.push(Record { term: 2, index: 8, payload: b"x" });
+    assert_eq!((indices(&log), log.last(), log.term_at(8)), (vec![6, 7, 8], 8, Some(2)));
+
+    log.free_trimmed(2);
+    assert_eq!((indices(&log), log.bytes), (vec![6, 7, 8], 6 * size), "no more than asked");
+    log.evict(8, 4 * size);
+    assert_eq!((indices(&log), log.bytes), (vec![6, 7, 8], 4 * size), "those trimmed first");
+    log.evict(8, 2 * size);
+    assert_eq!((indices(&log), log.bytes), (vec![7, 8], 2 * size), "then the log's");
+
+    log.trim_to(8);
+    assert_eq!((indices(&log), log.last()), (vec![], 8), "trimmed whole");
+    log.free_trimmed(usize::MAX);
+    assert_eq!((log.records.len(), log.bytes), (0, 0));
+    log.push(Record { term: 2, index: 9, payload: b"x" });
+    assert_eq!(indices(&log), [9]);
+}
+
+/// A snapshot's records are freed over the turns after it, a bounded number each, until none are
+/// left, though nothing more is proposed.
+#[test]
+fn a_snapshot_frees_its_records_a_few_a_turn() {
+    let mut rafts = cluster(1);
+    let raft = &mut rafts[0];
+    raft.on_tick(1000 * MS);
+    flush(raft);
+    for _ in 0..3 * MAX_FREED_A_TURN {
+        raft.propose(b"x");
+    }
+    flush(raft);
+    let (index, held) = (raft.commit_index(), raft.log.records.len());
+    assert_eq!(index, raft.last_index(), "committed, for the snapshot");
+    let members = raft.members_at(index);
+    raft.on_snapshot_saved(Snapshot { index, term: raft.term(), len: 1, checksum: 0, members });
+    let left: Vec<usize> = (0..5)
+        .map(|_| {
+            raft.take_outputs();
+            raft.log.records.len()
+        })
+        .collect();
+    let expected = [1, 2, 3, 4, 5].map(|turns| held.saturating_sub(turns * MAX_FREED_A_TURN));
+    assert_eq!(left, expected);
+    assert_eq!((left[4], raft.log.bytes), (0, 0));
+}
+
 /// An append carries records up to `MAX_APPEND_BYTES` exactly, and the next goes in another.
 #[test]
 fn an_append_is_filled_to_its_byte_limit() {
