@@ -1,5 +1,6 @@
-# The oldest Rust supported, Cargo.toml's `rust-version`: built and checked with, so it holds.
-# Raise both together. Nightly tools ask for theirs (`cargo +nightly`).
+# What CI's jobs and scripts/check.sh use. It overrides rustup's default toolchain, so a command
+# for another one names it: cargo +1.94 (the oldest Rust supported, Cargo.toml's `rust-version`,
+# which CI's msrv job tests: raise both together), cargo +nightly (fuzzing, coverage).
 [toolchain]
-channel = "1.94"
+channel = "stable"
 components = ["rustfmt", "clippy"]

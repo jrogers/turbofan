@@ -22,7 +22,8 @@ before writing code.
   public API (`scripts/public-deps.py`), `cargo deny`, `cargo semver-checks` against the last
   published version) before calling work done. A change that breaks the public API
   bumps the workspace version as it must (0.x: the minor) in the same commit, or the semver check
-  fails.
+  fails. It runs on stable; CI's `msrv` job tests the oldest Rust supported, as
+  `cargo +1.94 test --workspace --all-features --locked` does here.
   `cargo bench -p turbofan --bench cluster` for throughput and latency (`--features tls`
   adds runs over TLS) (CI's summary has
   each run's).

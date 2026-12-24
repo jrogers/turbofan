@@ -24,6 +24,20 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  # The oldest Rust supported (the workspace's rust-version); the other jobs use stable.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.94
+        id: toolchain
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      # Named, as rust-toolchain.toml overrides the default toolchain, and as the action names it
+      # (1.94.1): for +1.94 rustup installs another, without rustfmt.
+      - run: cargo "+${{ steps.toolchain.outputs.name }}" test --workspace --all-features --locked -- --exact --skip simulate
+
   # The public API against the last published version's (cargo-semver-checks): a break fails until
   # the workspace version is bumped to allow it.
   semver:
