@@ -12,6 +12,7 @@
 //! ```
 //!
 //! Every other command of [`turbofan::run`] too: `--no-fsync`, TLS, `add-member` and the rest.
+//! `BENCH_SNAPSHOT_EVERY=<entries>` sets how often the node snapshots, as it does the benchmark's own.
 
 use std::io::{self, Read};
 use std::process::ExitCode;
@@ -44,5 +45,10 @@ impl Service for Echo {
 
 fn main() -> ExitCode {
     // Every response a client can have in flight, kept for it: as the benchmark's nodes.
-    turbofan::run_with(SERVICE_ID, Echo, |config| config.node.egress_ring_entries = MAX_UNACKED)
+    turbofan::run_with(SERVICE_ID, Echo, |config| {
+        config.node.egress_ring_entries = MAX_UNACKED;
+        if let Ok(entries) = std::env::var("BENCH_SNAPSHOT_EVERY") {
+            config.node.snapshot_every_entries = entries.parse().expect("BENCH_SNAPSHOT_EVERY is a number of entries");
+        }
+    })
 }

@@ -136,6 +136,13 @@ log. A second table splits the messages' time between persisted, committed and a
 `BENCH_SECS` sets how long each run measures (10 s by default), and
 `BENCH_THROUGHPUT=<clients>x<in flight>` the throughput run's shape (`8x256` by default).
 
+The throughput run always has its 2,048 messages in flight, so its latency is mostly their queue:
+at 3 million a second, 2,048 of them take about 680 µs. For what a message waits at a load the cluster
+keeps up with, `BENCH_RATES=100000,500000,1000000` adds a run at each of those messages a second,
+sent on a schedule and timed from when each was due. A run whose msgs/s falls short of its rate is
+past what the cluster takes. `BENCH_SNAPSHOT_EVERY=<entries>` sets how often the nodes snapshot
+(`node.snapshot_every_entries`), the benchmark's own and `examples/echo.rs`'s.
+
 First come the messages' two runs on the core alone, `in memory`: the cluster a service's tests
 use (`turbofan::testing`), its nodes and clients on one thread, no sockets or files, its network
 and writes taking none of its time, timed by the wall's clock. That's what openraft's benchmark

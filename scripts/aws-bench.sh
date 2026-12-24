@@ -46,6 +46,13 @@
 #   LEASES       0: the nodes' read lease in ms (serve --read-lease), 0 for none: each remote run with
 #                each, space-separated, its table <run>-lease<ms>.md where LEASES has several or
 #                isn't 0. Under the nodes' election timeout (300 ms): 270, say.
+#   BUILDS       HEAD: the commits the nodes run, space-separated: each remote run with each in turn, to
+#                compare them on one cluster, its table <run>-<commit>.md where BUILDS has several. Each
+#                is built in a directory of its own; the benchmark driving them is always HEAD's.
+#   SNAPSHOTS    0: how often the nodes snapshot, in entries (BENCH_SNAPSHOT_EVERY), 0 for the default:
+#                each remote run with each, space-separated, its table <run>-snap<entries>.md where
+#                SNAPSHOTS has several or isn't 0. Every one of BUILDS must have it in its echo.
+#   RATES        none: messages a second, comma-separated (BENCH_RATES): every run adds one at each.
 #   ROUNDS       1: how many times the runs go round, every PIN and BUSY_POLL in turn each time, so
 #                that they're compared on one cluster, interleaved. A run's table is <run>.md, with
 #                -pin, -bp<µs> and -r<round> where PIN, BUSY_POLL or ROUNDS has several.
@@ -67,7 +74,15 @@ RUNS=${RUNS:-local nvme nvme-fsync nvme-tls nvme-tls-fsync ebs-fsync}
 PROFILE=${PROFILE:-0}
 NIC_COALESCE_OFF=${NIC_COALESCE_OFF:-1}
 PIN=${PIN:-1} BUSY_POLL=${BUSY_POLL:-50} ROUNDS=${ROUNDS:-1} DRIVERS=${DRIVERS:-tokio}
-LEASES=${LEASES:-0}
+LEASES=${LEASES:-0} BUILDS=${BUILDS:-HEAD} SNAPSHOTS=${SNAPSHOTS:-0} RATES=${RATES:-}
+[[ -z $RATES || $RATES =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || { echo "RATES are msgs/s, comma-separated, not $RATES" >&2; exit 2; }
+for n in $SNAPSHOTS; do [[ $n =~ ^(0|[1-9][0-9]*)$ ]] || { echo "SNAPSHOTS are in entries, not $n" >&2; exit 2; }; done
+# As commits, so that a name that moves meanwhile doesn't matter.
+COMMITS=''
+for build in $BUILDS; do
+    commit=$(git rev-parse --verify --quiet --short "$build^{commit}") || { echo "BUILDS: no commit $build" >&2; exit 2; }
+    COMMITS+="${COMMITS:+ }$commit"
+done
 for ms in $LEASES; do [[ $ms =~ ^[0-9]+$ ]] || { echo "LEASES are in ms, not $ms" >&2; exit 2; }; done
 for driver in $DRIVERS; do [[ $driver == tokio || $driver == spin ]] || { echo "DRIVERS are tokio or spin, not $driver" >&2; exit 2; }; done
 for pin in $PIN; do [[ $pin == 0 || $pin == 1 ]] || { echo "PIN is 0, 1 or both, not $pin" >&2; exit 2; }; done
@@ -269,6 +284,21 @@ on "$CLIENT" "set -e
     . ~/.cargo/env && cd src ${CARGO_ENV:+&& export $CARGO_ENV}
     cargo build -q --release -p turbofan --example echo --features tls
     cargo bench -q --no-run -p turbofan --bench cluster --features tls"
+# The nodes' binaries, builds/<commit>/echo: each commit's source and target its own, since in one
+# target cargo takes git archive's old mtimes for a build that's fresh.
+for commit in $COMMITS; do
+    log "building the nodes' $commit"
+    on "$CLIENT" "mkdir -p builds/$commit/src"
+    git archive --format=tar "$commit" | on "$CLIENT" "tar -x -C builds/$commit/src"
+    on "$CLIENT" "set -e
+        . ~/.cargo/env && cd builds/$commit/src ${CARGO_ENV:+&& export $CARGO_ENV}
+        cargo build -q --release -p turbofan --example echo --features tls
+        cp target/release/examples/echo ../echo
+        if [ '$SNAPSHOTS' != 0 ] && ! grep -q BENCH_SNAPSHOT_EVERY ../echo; then
+            echo \"$commit's echo doesn't take SNAPSHOTS\" >&2; exit 1
+        fi"
+done
+on "$CLIENT" 'sha256sum builds/*/echo' >"$OUT/builds.txt"
 if [[ $PROFILE == 1 ]]; then
     log "building samply $SAMPLY_VERSION"
     on "$CLIENT" ". ~/.cargo/env && cargo install -q --locked samply@$SAMPLY_VERSION"
@@ -280,7 +310,11 @@ fi
 # The binaries to the nodes, from the clients' machine, by the nodes' private addresses.
 scp -q -i "$KEY" -o UserKnownHostsFile="$OUT/known_hosts" "$KEY" "ubuntu@$CLIENT:.ssh/id_ed25519"
 for ip in "${PRIVATE[@]:0:3}"; do
-    on "$CLIENT" "scp -q -o StrictHostKeyChecking=accept-new src/target/release/examples/echo ubuntu@$ip:echo"
+    for commit in $COMMITS; do
+        # Still called echo there, for pgrep.
+        on "$CLIENT" "ssh -n -o StrictHostKeyChecking=accept-new ubuntu@$ip mkdir -p builds/$commit &&
+            scp -q builds/$commit/echo ubuntu@$ip:builds/$commit/echo"
+    done
     if [[ $PROFILE == 1 ]]; then
         on "$CLIENT" "scp -q .cargo/bin/samply ubuntu@$ip:samply"
     fi
@@ -317,6 +351,11 @@ PINNED=''
 SPIN=''
 # The read lease's flag for the nodes: --read-lease <ms>, or none.
 LEASE=''
+# The commit whose build the nodes run, and its setting for how often they snapshot, or none.
+COMMIT=${COMMITS%% *}
+SNAPSHOT=''
+# The benchmark's runs at a rate, or none.
+RATE_ENV=${RATES:+BENCH_RATES=$RATES}
 
 # Every machine's interrupts and busy polling, for a PIN and a BUSY_POLL: interrupts on CPU 0 with
 # irqbalance stopped, or back on every CPU and irqbalance running, as the machine started. An
@@ -372,7 +411,7 @@ remote() {
     local name=$1 data=$2 extra=$3 fsync=$4 tls=$5 i status_tls='' bench_tls=''
     for i in 1 2 3; do
         on "${PUBLIC[i-1]}" "TURBOFAN_ADMIN_TOKEN=$ADMIN_TOKEN TURBOFAN_PEER_TOKEN=$PEER_TOKEN $JEMALLOC \
-            $PINNED nohup ./echo serve --id $i --data $data/n$i $FLAGS $extra $SPIN $LEASE >node.log 2>&1 </dev/null &"
+            $SNAPSHOT $PINNED nohup builds/$COMMIT/echo serve --id $i --data $data/n$i $FLAGS $extra $SPIN $LEASE >node.log 2>&1 </dev/null &"
     done
     if [[ $tls == 1 ]]; then
         status_tls='--tls-ca certs/ca.pem'
@@ -401,7 +440,7 @@ remote() {
             --admin ${PRIVATE[0]}:7201 $status_tls" >"$OUT/$name-status.txt"
     fi
     log "run $name"
-    on "$CLIENT" "$(bench "BENCH_SECS=$BENCH_SECS BENCH_CLUSTER=$CLIENTS BENCH_FSYNC=$fsync $bench_tls $JEMALLOC" \
+    on "$CLIENT" "$(bench "BENCH_SECS=$BENCH_SECS BENCH_CLUSTER=$CLIENTS BENCH_FSYNC=$fsync $RATE_ENV $bench_tls $JEMALLOC" \
         "$HOME_DIR/bench.json.gz")" | tee "$OUT/$name.md"
     for i in 1 2 3; do
         # By name: `-f 'echo serve'` matches this command's own shell too, and kills it.
@@ -426,7 +465,7 @@ one() {
     case $run in
         local)
             log "run $name"
-            on "$CLIENT" "mkdir -p /data/tmp && $(bench "TMPDIR=/data/tmp BENCH_SECS=$BENCH_SECS $JEMALLOC" \
+            on "$CLIENT" "mkdir -p /data/tmp && $(bench "TMPDIR=/data/tmp BENCH_SECS=$BENCH_SECS $RATE_ENV $JEMALLOC" \
                 "$HOME_DIR/bench.json.gz")" | tee "$OUT/$name.md"
             if [[ $PROFILE == 1 ]]; then
                 fetch_profile "$CLIENT" bench "$OUT/$name-bench"
@@ -450,19 +489,28 @@ for round in $(seq "$ROUNDS"); do
             for run in $RUNS; do
                 for driver in $DRIVERS; do
                     for ms in $LEASES; do
-                        [[ $run == local && ($driver != "${DRIVERS%% *}" || $ms != "${LEASES%% *}") ]] && continue
-                        SPIN=''
-                        [[ $driver == spin ]] && SPIN=--spin
-                        LEASE=''
-                        [[ $ms != 0 ]] && LEASE="--read-lease $ms"
-                        name=$run
-                        [[ $DRIVERS == *' '* && $run != local ]] && name+=-$driver
-                        [[ ($LEASES == *' '* || $LEASES != 0) && $run != local ]] && name+=-lease$ms
-                        [[ $PIN == *' '* && $pin == 1 ]] && name+=-pin
-                        [[ $BUSY_POLL == *' '* ]] && name+=-bp$us
-                        [[ $ROUNDS -gt 1 ]] && name+=-r$round
-                        one "$run" "$name"
-                        NAMES+=("$name")
+                        for entries in $SNAPSHOTS; do
+                            for commit in $COMMITS; do
+                                # In-process: what the nodes run with changes nothing, so once.
+                                [[ $run == local && "$driver $ms $entries $commit" != \
+                                    "${DRIVERS%% *} ${LEASES%% *} ${SNAPSHOTS%% *} ${COMMITS%% *}" ]] && continue
+                                SPIN='' LEASE='' SNAPSHOT='' COMMIT=$commit name=$run
+                                [[ $driver == spin ]] && SPIN=--spin
+                                [[ $ms != 0 ]] && LEASE="--read-lease $ms"
+                                [[ $entries != 0 ]] && SNAPSHOT="BENCH_SNAPSHOT_EVERY=$entries"
+                                if [[ $run != local ]]; then
+                                    [[ $DRIVERS == *' '* ]] && name+=-$driver
+                                    [[ $LEASES == *' '* || $LEASES != 0 ]] && name+=-lease$ms
+                                    [[ $SNAPSHOTS == *' '* || $SNAPSHOTS != 0 ]] && name+=-snap$entries
+                                    [[ $COMMITS == *' '* ]] && name+=-$commit
+                                fi
+                                [[ $PIN == *' '* && $pin == 1 ]] && name+=-pin
+                                [[ $BUSY_POLL == *' '* ]] && name+=-bp$us
+                                [[ $ROUNDS -gt 1 ]] && name+=-r$round
+                                one "$run" "$name"
+                                NAMES+=("$name")
+                            done
+                        done
                     done
                 done
             done
@@ -479,6 +527,8 @@ done
     [[ $NIC_COALESCE_OFF == 1 ]] && echo && echo "NIC interrupt moderation off (NIC_COALESCE_OFF=1)."
     [[ $DRIVERS != tokio ]] && echo && echo "DRIVERS=$DRIVERS (spin: serve --spin)."
     [[ $LEASES != 0 ]] && echo && echo "LEASES=$LEASES (ms: serve --read-lease; 0 none)."
+    [[ $SNAPSHOTS != 0 ]] && echo && echo "SNAPSHOTS=$SNAPSHOTS (entries: BENCH_SNAPSHOT_EVERY; 0 the default)."
+    echo && echo "The nodes' builds, by sha256:" && echo && sed 's/^/    /' "$OUT/builds.txt"
     [[ $PIN$BUSY_POLL != 00 ]] && echo && echo "PIN=$PIN, BUSY_POLL=$BUSY_POLL, ROUNDS=$ROUNDS: see tuning.txt."
     if [[ $PROFILE == 1 ]]; then
         echo

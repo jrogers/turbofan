@@ -35,6 +35,17 @@
 //! `BENCH_READ_LEASE=<ms>` has the leader answer queries from a lease
 //! ([`turbofan::raft::Config::read_lease`]), without a round trip to a quorum.
 //!
+//! `BENCH_RATES=<msgs/s,...>` adds a run of messages at each of those rates, over the throughput run's
+//! clients: what a message waits at a load the cluster keeps up with, where the throughput run's
+//! latency is mostly its own window queueing. Messages are sent on a schedule, whatever has been
+//! answered, and timed from when each was due, so one held up by those before it counts its wait. A
+//! client sends at most [`MAX_UNACKED`](turbofan::client::MAX_UNACKED) ahead of its answers, what's
+//! due past that waiting its turn. A run whose msgs/s is short of its rate is past what the cluster
+//! takes, its latencies then only how far behind it fell.
+//!
+//! `BENCH_SNAPSHOT_EVERY=<entries>` sets how often the nodes snapshot
+//! ([`turbofan::node::Config::snapshot_every_entries`]), here and in `examples/echo.rs`.
+//!
 //! `BENCH_CLUSTER=<addr,...>` drives a cluster running elsewhere instead, the clients alone in
 //! this process: the client addresses of nodes of `examples/echo.rs`, on machines of their own, so
 //! the clients don't take the nodes' CPUs. The nodes' runs alone, as they're configured:
@@ -55,12 +66,22 @@ use turbofan::testing::{self, ClientId};
 use turbofan::tls::{ClientTls, NodeTls};
 use turbofan::{ClusterClient, Ctx, Service, SessionId, SnapshotWriter, node};
 
+use tokio::sync::mpsc;
+
 const SERVICE_ID: u32 = 9;
 const PAYLOAD_BYTES: usize = 64;
 const MS: u64 = 1_000_000;
 /// A run below this share of the baseline's msgs/s is flagged: shared CI runners are noisy, so
 /// only a wide margin means anything.
 const REGRESSION_PERCENT: u64 = 70;
+
+/// The most sends a second of a run at a rate, over every client: a faster one sends several
+/// messages each time. One thread keeps this schedule with time to spare.
+const MAX_SENDS_PER_SEC: u64 = 100_000;
+/// How long a run at a rate waits, once its last message is due, for what's not answered yet.
+const DRAIN: Duration = Duration::from_secs(5);
+/// A send due sooner than this is waited for awake: a sleep may last this much too long.
+const MAX_OVERSLEEP: Duration = Duration::from_micros(200);
 
 /// The stages' histograms, as `metrics::record_latencies` names them: persisted, committed, applied.
 const STAGES: [&str; 3] =
@@ -180,7 +201,8 @@ async fn main() {
         for (name, clients, window) in [("latency, in memory", 1, 1), ("throughput, in memory", shape.0, shape.1)] {
             let mut latencies = in_memory(clients, window, secs);
             latencies.sort_unstable();
-            let (msgs, row) = table_row(name, clients, window, &latencies, secs);
+            let msgs = latencies.len() as u64 / secs;
+            let row = table_row(name, &format!("{clients} × {window}"), msgs, &latencies);
             report((name.to_owned(), msgs, row, None, 0));
         }
         let dir = tempfile::tempdir().unwrap();
@@ -268,8 +290,21 @@ fn throughput_shape() -> (usize, usize) {
         .expect("BENCH_THROUGHPUT is <clients>x<in flight>, at most MAX_UNACKED in flight a client")
 }
 
+/// How often the nodes snapshot, in entries, from `BENCH_SNAPSHOT_EVERY`.
+fn snapshot_every() -> Option<u64> {
+    let entries = std::env::var("BENCH_SNAPSHOT_EVERY").ok()?;
+    Some(entries.parse().expect("BENCH_SNAPSHOT_EVERY is a number of entries"))
+}
+
+/// The rates to run at, in messages a second, from `BENCH_RATES`: none by default.
+fn rates() -> Vec<u64> {
+    let Ok(rates) = std::env::var("BENCH_RATES") else { return Vec::new() };
+    let rate = |r: &str| r.parse().ok().filter(|&r| r > 0).expect("BENCH_RATES are messages a second: 100000,500000");
+    rates.split(',').map(rate).collect()
+}
+
 /// Both runs on the cluster at `addrs`, the throughput run's `(clients, in flight)` as
-/// `shape`, and without fsync the queries' two: each one's name, msgs/s, table row, row of stages
+/// `shape`, those at [`rates`], and without fsync the queries' two: each one's name, msgs/s, table row, row of stages
 /// (none for queries, which aren't logged), and how many times its clients reattached.
 async fn bench(
     addrs: &[String],
@@ -286,7 +321,8 @@ async fn bench(
         let (mut latencies, by_stage, reattached) = run(addrs, tls, clients, window, secs, stages).await;
         latencies.sort_unstable();
         let failover = if reattached > 0 { format!(" ⚠️ {reattached} reattached") } else { String::new() };
-        let (msgs, row) = table_row(&format!("{name}{over}{failover}"), clients, window, &latencies, secs);
+        let msgs = latencies.len() as u64 / secs;
+        let row = table_row(&format!("{name}{over}{failover}"), &format!("{clients} × {window}"), msgs, &latencies);
         let both = |sorted: &[u64]| format!("{} / {}", per_mille(sorted, 500), per_mille(sorted, 990));
         let [persisted, committed, applied] = by_stage.each_ref().map(|s| both(s));
         // The stages are the nodes' metrics: none from a cluster elsewhere.
@@ -294,24 +330,31 @@ async fn bench(
             .then(|| format!("| {name}{over} | {persisted} | {committed} | {applied} | {} |", both(&latencies)));
         rows.push((format!("{name}{over}"), msgs, row, stage_row, reattached));
     }
+    for rate in rates() {
+        let (mut latencies, answered, reattached) = run_at(addrs, tls, shape.0, rate, secs).await;
+        latencies.sort_unstable();
+        let failover = if reattached > 0 { format!(" ⚠️ {reattached} reattached") } else { String::new() };
+        let (name, msgs) = (format!("at {rate}/s{over}"), answered / secs);
+        let row = table_row(&format!("{name}{failover}"), &format!("{} at a rate", shape.0), msgs, &latencies);
+        rows.push((name, msgs, row, None, reattached));
+    }
     if fsync == driver::Fsync::Never {
         for (name, clients, window) in [("query latency", 1, 1), ("query throughput", shape.0, shape.1)] {
             let mut latencies = run_queries(addrs, tls, clients, window, secs).await;
             latencies.sort_unstable();
-            let (msgs, row) = table_row(&format!("{name}{over}"), clients, window, &latencies, secs);
+            let msgs = latencies.len() as u64 / secs;
+            let row = table_row(&format!("{name}{over}"), &format!("{clients} × {window}"), msgs, &latencies);
             rows.push((format!("{name}{over}"), msgs, row, None, 0));
         }
     }
     rows
 }
 
-/// A run's msgs/s, and its row of the table, from its latencies over `secs`, `sorted`.
-fn table_row(name: &str, clients: usize, window: usize, sorted: &[u64], secs: u64) -> (u64, String) {
-    let msgs = sorted.len() as u64 / secs;
+/// A run's row of the table, its clients and what each has in flight as `load`, from its latencies,
+/// `sorted`.
+fn table_row(name: &str, load: &str, msgs: u64, sorted: &[u64]) -> String {
     let at = |q: usize| per_mille(sorted, q);
-    let row =
-        format!("| {name} | {clients} × {window} | {msgs} | {} | {} | {} | {} |", at(500), at(990), at(999), at(1000));
-    (msgs, row)
+    format!("| {name} | {load} | {msgs} | {} | {} | {} | {} |", at(500), at(990), at(999), at(1000))
 }
 
 /// The core alone: three nodes in memory, `clients` sessions each keeping `window` messages in
@@ -415,6 +458,7 @@ fn start(dir: &Path, tls: bool, fsync: driver::Fsync) -> (Vec<String>, Option<Cl
         // Every response a client can have in flight, kept for it.
         node.egress_ring_entries = MAX_UNACKED;
         node.raft.read_lease = read_lease();
+        node.snapshot_every_entries = snapshot_every().unwrap_or(node.snapshot_every_entries);
         let peers = ids.iter().map(|&m| (m, addr(0, m))).collect();
         let mut config =
             driver::Config::new(node, SERVICE_ID, dir.join(id.to_string()), peers, addr(3, id), addr(6, id));
@@ -489,6 +533,128 @@ async fn run(
         reattached += times;
     }
     (latencies, stages.take(), reattached)
+}
+
+/// `clients` sessions sent `rate` messages a second between them, for a warm-up second then `secs`:
+/// the latency of each message due after the warm-up, from when it was due; how many were
+/// answered in those `secs`, whenever due; and how many times the clients reattached. One not
+/// answered [`DRAIN`] after the end is timed as if it were then.
+async fn run_at(
+    addrs: &[String],
+    tls: Option<&ClientTls>,
+    clients: usize,
+    rate: u64,
+    secs: u64,
+) -> (Vec<u64>, u64, usize) {
+    let mut sessions = Vec::new();
+    for _ in 0..clients {
+        sessions.push(connect(addrs, tls).await);
+    }
+    let each = rate.div_ceil(MAX_SENDS_PER_SEC);
+    let start = Instant::now();
+    let warm = start + Duration::from_secs(1);
+    let end = warm + Duration::from_secs(secs);
+    let (mut due, mut tasks) = (Vec::new(), Vec::new());
+    for client in sessions {
+        // Unbounded, for the schedule to go on whatever the cluster does: at most the run's sends.
+        let (tx, rx) = mpsc::unbounded_channel();
+        due.push(tx);
+        tasks.push(tokio::spawn(send_as_due(client, rx, usize::try_from(each).unwrap(), warm, end)));
+    }
+    // A thread, not a task: tokio's timer is no finer than a millisecond.
+    let pacer = std::thread::spawn(move || pace(&due, start, end, rate, each));
+    let (mut latencies, mut answered, mut reattached) = (Vec::new(), 0, 0);
+    for task in tasks {
+        let (some, in_time, times) = task.await.unwrap();
+        latencies.extend(some);
+        answered += in_time;
+        reattached += times;
+    }
+    pacer.join().unwrap();
+    (latencies, answered, reattached)
+}
+
+/// Tells the clients behind `due`, in turn, when each send of `each` messages is due, as it is:
+/// `rate` messages a second from `start` to `end`.
+fn pace(due: &[mpsc::UnboundedSender<Instant>], start: Instant, end: Instant, rate: u64, each: u64) {
+    for (n, client) in (0..).zip(due.iter().cycle()) {
+        // From the start, not from the send before, so that being late once doesn't move the rest.
+        let after = u128::from(n * each) * 1_000_000_000 / u128::from(rate);
+        let at = start + Duration::from_nanos(u64::try_from(after).unwrap());
+        if at >= end {
+            return;
+        }
+        loop {
+            let left = at.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            } else if left > MAX_OVERSLEEP {
+                std::thread::sleep(left - MAX_OVERSLEEP);
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        // Gone only if its task panicked, which joining it says.
+        let _ = client.send(at);
+    }
+}
+
+/// Sends `each` messages whenever `due` says, until it closes and they're answered, or [`DRAIN`]
+/// past `end`. As [`run_at`], for one client.
+async fn send_as_due(
+    mut client: ClusterClient,
+    mut due: mpsc::UnboundedReceiver<Instant>,
+    each: usize,
+    warm: Instant,
+    end: Instant,
+) -> (Vec<u64>, u64, usize) {
+    assert!(each <= MAX_UNACKED, "a send fits in a client's window");
+    let payload = vec![7; PAYLOAD_BYTES];
+    let (mut in_flight, mut events, mut open) = (VecDeque::<Instant>::new(), Vec::new(), true);
+    let (mut latencies, mut answered, mut reattached) = (Vec::new(), 0, 0);
+    let ns = |from: Instant, to: Instant| u64::try_from((to - from).as_nanos()).unwrap();
+    let drained = tokio::time::sleep_until((end + DRAIN).into());
+    tokio::pin!(drained);
+    while open || !in_flight.is_empty() {
+        tokio::select! {
+            at = due.recv(), if open && in_flight.len() + each <= MAX_UNACKED => {
+                let Some(at) = at else { open = false; continue };
+                let before = in_flight.len();
+                in_flight.extend(std::iter::repeat_n(at, each));
+                // Those due meanwhile go with it, as a gateway behind would send them.
+                while in_flight.len() + each <= MAX_UNACKED && let Ok(at) = due.try_recv() {
+                    in_flight.extend(std::iter::repeat_n(at, each));
+                }
+                client.send_batch(std::iter::repeat_n(payload.clone(), in_flight.len() - before)).await.unwrap();
+            }
+            received = client.recv_many(&mut events, MAX_UNACKED) => {
+                assert!(received > 0, "the session lasts");
+                let now = Instant::now();
+                for event in events.drain(..) {
+                    match event {
+                        Event::Opened(_) => reattached += 1,
+                        Event::Message(_) => {
+                            let at = in_flight.pop_front().unwrap();
+                            if at >= warm {
+                                latencies.push(ns(at, now));
+                            }
+                            // Whenever it was due: past its limit, what the cluster does take.
+                            answered += u64::from((warm..end).contains(&now));
+                        }
+                        other => panic!("unexpected {other:?}"),
+                    }
+                }
+            }
+            () = &mut drained => break,
+        }
+    }
+    // Left out, the slowest would be what a run past the cluster's limit doesn't show.
+    let now = Instant::now();
+    while let Ok(at) = due.try_recv() {
+        in_flight.extend(std::iter::repeat_n(at, each));
+    }
+    latencies.extend(in_flight.into_iter().filter(|&at| at >= warm).map(|at| ns(at, now)));
+    (latencies, answered, reattached)
 }
 
 /// The `q`th per mille of `sorted`; none (a leader change, a slow runner) shows as -.
