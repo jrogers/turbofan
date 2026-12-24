@@ -4,6 +4,14 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
+## Unreleased
+
+### Changed
+
+- Metrics are reported through `metrics` 0.25, from 0.24. Install a recorder built on 0.25
+  (`metrics-exporter-prometheus` 0.19, say): one on 0.24 gets none of turbofan's metrics, with no
+  error.
+
 ## 0.14.4 (2026-12-23)
 
 ### Changed

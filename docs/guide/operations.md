@@ -149,8 +149,8 @@ no leader to follow: stop it yourself. Started again with the others, it catches
 ## Metrics
 
 A node reports through the [`metrics`](https://docs.rs/metrics) facade. Install a recorder in the
-service's binary before `run` (a Prometheus exporter, say) to collect them; without one, they go
-nowhere. The main ones:
+service's binary before `run` (a Prometheus exporter, say) to collect them; without one, or with one
+built on another version of `metrics` than 0.25, they go nowhere. The main ones:
 
 | Name | |
 |---|---|
