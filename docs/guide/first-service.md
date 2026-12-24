@@ -14,7 +14,7 @@ Nodes and clients run on [tokio](https://docs.rs/tokio):
 
 ```toml
 [dependencies]
-turbofan = "0.14"
+turbofan = "0.15"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
