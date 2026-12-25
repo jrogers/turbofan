@@ -63,6 +63,12 @@ commit. The busier the cluster, the bigger the batches.
   Off, a message on its own took 4 µs more (147 µs to 151 µs p50), and full load was 1 to 2% less.
   Not pinned, busy polling did the same to p99.9, though not to p99. A spinning node has no such
   stalls with it on.
+
+  With `--no-fsync`, not spinning, it's a trade (a41531f, three rounds each, pinned): off, a message
+  on its own took 95 µs p50, not 88 to 90, and one of a steady million a second 119 to 120 µs, not
+  110 to 112; but p99.9 at that million was 0.34 to 0.38 ms, not 1.0 to 2.9. At 100,000 and 500,000 a
+  second p99.9 was the same either way, and so was full load. Have it on if the load is light and
+  every microsecond counts, off if the slowest messages of a heavy one do.
 - **Spinning, on Linux.** By default the node and its connections are tasks on tokio's threads,
   and a message crosses from one to another four times on the leader and twice on a follower,
   each a wake-up of a thread that was asleep. With `serve --spin` (`driver::Config::spin`) the node runs on three threads of
