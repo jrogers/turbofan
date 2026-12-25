@@ -20,6 +20,7 @@ a patch version (0.1.1) doesn't.
   since a write no longer waits for the file to grow to be seen. A cluster of three or more then
   needs every voter back to elect a leader; one of one or two, an operator (see the guide's *A log in
   doubt*).
+- The guide no longer advises busy polling for a spinning node, for which it does nothing.
 
 ## 0.15.2 (2026-12-25)
 

@@ -34,17 +34,24 @@
 #   PIN          1 (the default): on every machine the interrupts on CPU 0 (irqbalance stopped), and
 #                the nodes and the benchmark on the other CPUs, away from them; 0 leaves both to the
 #                kernel and irqbalance. "0 1": each run both ways, in turn.
-#   BUSY_POLL    µs the kernel busy-polls the NIC for a socket with nothing to read (net.core.busy_poll,
-#                for epoll, as tokio waits; net.core.busy_read), on every machine; 0 none. auto (the
-#                default): as the guide's chapter advises, 50 for spin nodes and 0 for tokio's, whose
-#                slowest messages it holds up for milliseconds (synced, at a steady 100,000/s: p99.9
-#                3.4 ms, 0.27 without). It was 50 for both until 0.15.2: BUSY_POLL=50 compares with
-#                those runs. Several, space-separated: each run with each. PIN=0 BUSY_POLL=0 leaves
-#                the machines as they started.
+#   BUSY_POLL    0 (the default): µs the kernel busy-polls the NIC for a socket with nothing to read
+#                (net.core.busy_poll, for epoll, as tokio waits; net.core.busy_read), on every machine; 0
+#                none, as the guide's chapter advises: it holds a tokio node's slowest messages up for
+#                milliseconds, and a spinning node's sockets are never waited on, so never polled. It was
+#                50 until 0.15.2: BUSY_POLL=50 compares with those runs. Several, space-separated: each
+#                run with each. PIN=0 BUSY_POLL=0 leaves the machines as they started.
 #   DRIVERS      tokio: how the nodes run, each remote run with each, space-separated: tokio (its
 #                multi-threaded runtime) or spin (serve --spin: three threads that never sleep). A
 #                run's table is <run>-<driver>.md where DRIVERS has both; local is in-process, so it
 #                runs once, as tokio.
+#   CLIENT_DRIVERS  tokio: how the benchmark's clients run, each remote run with each, space-separated:
+#                tokio, or spin (BENCH_SPIN_CLIENT: one thread that never sleeps; its throughput runs
+#                are that thread's limit, not the nodes'). A run's table is <run>-client-<driver>.md where
+#                CLIENT_DRIVERS has both.
+#   PROBE        1: before the runs, what the machines do without turbofan, into probe.txt: TCP round
+#                trips between each two (sockperf), waiting and spinning, with each BUSY_POLL of 0 and 50;
+#                and on each node a small append and its sync (scripts/sync-probe.py), to a file that
+#                grows and to one with its space written ahead.
 #   LEASES       0: the nodes' read lease in ms (serve --read-lease), 0 for none: each remote run with
 #                each, space-separated, its table <run>-lease<ms>.md where LEASES has several or
 #                isn't 0. Under the nodes' election timeout (300 ms): 270, say.
@@ -75,7 +82,8 @@ MAX_MINUTES=${MAX_MINUTES:-180}
 RUNS=${RUNS:-local nvme nvme-fsync nvme-tls nvme-tls-fsync ebs-fsync}
 PROFILE=${PROFILE:-0}
 NIC_COALESCE_OFF=${NIC_COALESCE_OFF:-1}
-PIN=${PIN:-1} BUSY_POLL=${BUSY_POLL:-auto} ROUNDS=${ROUNDS:-1} DRIVERS=${DRIVERS:-tokio}
+PIN=${PIN:-1} BUSY_POLL=${BUSY_POLL:-0} ROUNDS=${ROUNDS:-1} DRIVERS=${DRIVERS:-tokio}
+CLIENT_DRIVERS=${CLIENT_DRIVERS:-tokio} PROBE=${PROBE:-0}
 LEASES=${LEASES:-0} BUILDS=${BUILDS:-HEAD} SNAPSHOTS=${SNAPSHOTS:-0} RATES=${RATES:-}
 [[ -z $RATES || $RATES =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || { echo "RATES are msgs/s, comma-separated, not $RATES" >&2; exit 2; }
 for n in $SNAPSHOTS; do [[ $n =~ ^(0|[1-9][0-9]*)$ ]] || { echo "SNAPSHOTS are in entries, not $n" >&2; exit 2; }; done
@@ -87,8 +95,10 @@ for build in $BUILDS; do
 done
 for ms in $LEASES; do [[ $ms =~ ^[0-9]+$ ]] || { echo "LEASES are in ms, not $ms" >&2; exit 2; }; done
 for driver in $DRIVERS; do [[ $driver == tokio || $driver == spin ]] || { echo "DRIVERS are tokio or spin, not $driver" >&2; exit 2; }; done
+for driver in $CLIENT_DRIVERS; do [[ $driver == tokio || $driver == spin ]] || { echo "CLIENT_DRIVERS are tokio or spin, not $driver" >&2; exit 2; }; done
+[[ $PROBE == 0 || $PROBE == 1 ]] || { echo "PROBE is 0 or 1, not $PROBE" >&2; exit 2; }
 for pin in $PIN; do [[ $pin == 0 || $pin == 1 ]] || { echo "PIN is 0, 1 or both, not $pin" >&2; exit 2; }; done
-for us in $BUSY_POLL; do [[ $us =~ ^(auto|[0-9]+)$ ]] || { echo "BUSY_POLL is in µs, or auto, not $us" >&2; exit 2; }; done
+for us in $BUSY_POLL; do [[ $us =~ ^[0-9]+$ ]] || { echo "BUSY_POLL is in µs, not $us" >&2; exit 2; }; done
 [[ $ROUNDS =~ ^[1-9][0-9]*$ ]] || { echo "ROUNDS is a count, not $ROUNDS" >&2; exit 2; }
 [[ $NIC_COALESCE_OFF == 0 || $NIC_COALESCE_OFF == 1 ]] || { echo "NIC_COALESCE_OFF is 0 or 1" >&2; exit 2; }
 [[ $PROFILE == 0 || $PROFILE == 1 ]] || { echo "PROFILE is 0 or 1, not $PROFILE" >&2; exit 2; }
@@ -351,6 +361,8 @@ JEMALLOC='LD_PRELOAD=/usr/lib/$(uname -m)-linux-gnu/libjemalloc.so.2'
 PINNED=''
 # The driver's flag for the nodes: --spin, or none.
 SPIN=''
+# The benchmark's setting for its clients, or none.
+SPIN_CLIENT=''
 # The read lease's flag for the nodes: --read-lease <ms>, or none.
 LEASE=''
 # The commit whose build the nodes run, and its setting for how often they snapshot, or none.
@@ -433,12 +445,12 @@ remote() {
             on "${PUBLIC[i-1]}" 'nohup ./samply record --save-only --unstable-presymbolicate -o profile.json.gz \
                 -p "$(pgrep -x echo)" >samply.log 2>&1 </dev/null &'
         done
-        # Which node's profile is the leader's.
-        on "$CLIENT" "TURBOFAN_ADMIN_TOKEN=$ADMIN_TOKEN src/target/release/examples/echo status \
-            --admin ${PRIVATE[0]}:7201 $status_tls" >"$OUT/$name-status.txt"
     fi
+    # Which node leads: whose profile is the leader's, and which of the probe's round trips are a message's.
+    on "$CLIENT" "TURBOFAN_ADMIN_TOKEN=$ADMIN_TOKEN src/target/release/examples/echo status \
+        --admin ${PRIVATE[0]}:7201 $status_tls" >"$OUT/$name-status.txt"
     log "run $name"
-    on "$CLIENT" "$(bench "BENCH_SECS=$BENCH_SECS BENCH_CLUSTER=$CLIENTS BENCH_FSYNC=$fsync $RATE_ENV $bench_tls $JEMALLOC" \
+    on "$CLIENT" "$(bench "BENCH_SECS=$BENCH_SECS BENCH_CLUSTER=$CLIENTS BENCH_FSYNC=$fsync $SPIN_CLIENT $RATE_ENV $bench_tls $JEMALLOC" \
         "$HOME_DIR/bench.json.gz")" | tee "$OUT/$name.md"
     for i in 1 2 3; do
         # By name: `-f 'echo serve'` matches this command's own shell too, and kills it.
@@ -478,6 +490,40 @@ one() {
     esac
 }
 
+# PROBE's: machine 0 to 2 the nodes, 3 the clients'.
+probe() {
+    local us from to mode host
+    for host in "${PUBLIC[@]}"; do
+        on "$host" 'sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get -qq install -y sockperf >/dev/null'
+    done
+    for us in 0 50; do
+        tune 1 "$us"
+        for mode in '' --nonblocked; do
+            for host in "${PUBLIC[@]}"; do
+                on "$host" "$PINNED nohup sockperf server --tcp -p 7001 $mode >sockperf.log 2>&1 </dev/null &"
+            done
+            sleep 1
+            for from in 3 0 1; do
+                for to in 0 1 2; do
+                    [[ $from == 3 || $from -lt $to ]] || continue
+                    echo "== round trip $from to $to, busy_poll $us, ${mode:-waiting}"
+                    on "${PUBLIC[from]}" "$PINNED sockperf ping-pong --tcp --full-rtt -i ${PRIVATE[to]} -p 7001 -m 128 -t 3 $mode" |
+                        grep -E 'Summary|percentile (50|99)\.0'
+                done
+            done
+            for host in "${PUBLIC[@]}"; do on "$host" 'pkill -INT -x sockperf; while pgrep -x sockperf >/dev/null; do sleep 0.2; done'; done
+        done
+    done
+    for from in 0 1 2; do
+        echo "== sync, node $from"
+        on "${PUBLIC[from]}" "$PINNED python3 - /data" <scripts/sync-probe.py
+    done
+}
+if [[ $PROBE == 1 ]]; then
+    log "probing the network and the drives"
+    probe | tee "$OUT/probe.txt"
+fi
+
 NAMES=()
 # The PIN and busy polling the machines have, once tuned.
 TUNED=''
@@ -489,34 +535,33 @@ for round in $(seq "$ROUNDS"); do
                     for ms in $LEASES; do
                         for entries in $SNAPSHOTS; do
                             for commit in $COMMITS; do
-                                # In-process: what the nodes run with changes nothing, so once.
-                                [[ $run == local && "$driver $ms $entries $commit" != \
-                                    "${DRIVERS%% *} ${LEASES%% *} ${SNAPSHOTS%% *} ${COMMITS%% *}" ]] && continue
-                                SPIN='' LEASE='' SNAPSHOT='' COMMIT=$commit name=$run
-                                [[ $driver == spin ]] && SPIN=--spin
-                                [[ $ms != 0 ]] && LEASE="--read-lease $ms"
-                                [[ $entries != 0 ]] && SNAPSHOT="BENCH_SNAPSHOT_EVERY=$entries"
-                                if [[ $run != local ]]; then
-                                    [[ $DRIVERS == *' '* ]] && name+=-$driver
-                                    [[ $LEASES == *' '* || $LEASES != 0 ]] && name+=-lease$ms
-                                    [[ $SNAPSHOTS == *' '* || $SNAPSHOTS != 0 ]] && name+=-snap$entries
-                                    [[ $COMMITS == *' '* ]] && name+=-$commit
-                                fi
-                                [[ $PIN == *' '* && $pin == 1 ]] && name+=-pin
-                                [[ $BUSY_POLL == *' '* ]] && name+=-bp$us
-                                [[ $ROUNDS -gt 1 ]] && name+=-r$round
-                                poll=$us
-                                if [[ $us == auto ]]; then
-                                    # In-process, the nodes are tokio's.
-                                    [[ $driver == spin && $run != local ]] && poll=50 || poll=0
-                                fi
-                                # With both 0, the machines as they started.
-                                if [[ $PIN$BUSY_POLL != 00 && $TUNED != "$pin $poll" ]]; then
-                                    tune "$pin" "$poll"
-                                    TUNED="$pin $poll"
-                                fi
-                                one "$run" "$name"
-                                NAMES+=("$name")
+                                for clients in $CLIENT_DRIVERS; do
+                                    # In-process: what the nodes run with changes nothing, so once.
+                                    [[ $run == local && "$driver $ms $entries $commit $clients" != \
+                                        "${DRIVERS%% *} ${LEASES%% *} ${SNAPSHOTS%% *} ${COMMITS%% *} ${CLIENT_DRIVERS%% *}" ]] && continue
+                                    SPIN='' SPIN_CLIENT='' LEASE='' SNAPSHOT='' COMMIT=$commit name=$run
+                                    [[ $driver == spin ]] && SPIN=--spin
+                                    [[ $clients == spin ]] && SPIN_CLIENT=BENCH_SPIN_CLIENT=1
+                                    [[ $ms != 0 ]] && LEASE="--read-lease $ms"
+                                    [[ $entries != 0 ]] && SNAPSHOT="BENCH_SNAPSHOT_EVERY=$entries"
+                                    if [[ $run != local ]]; then
+                                        [[ $DRIVERS == *' '* ]] && name+=-$driver
+                                        [[ $LEASES == *' '* || $LEASES != 0 ]] && name+=-lease$ms
+                                        [[ $SNAPSHOTS == *' '* || $SNAPSHOTS != 0 ]] && name+=-snap$entries
+                                        [[ $COMMITS == *' '* ]] && name+=-$commit
+                                        [[ $CLIENT_DRIVERS == *' '* ]] && name+=-client-$clients
+                                    fi
+                                    [[ $PIN == *' '* && $pin == 1 ]] && name+=-pin
+                                    [[ $BUSY_POLL == *' '* ]] && name+=-bp$us
+                                    [[ $ROUNDS -gt 1 ]] && name+=-r$round
+                                    # With both 0, the machines as they started.
+                                    if [[ $PIN$BUSY_POLL != 00 && $TUNED != "$pin $us" ]]; then
+                                        tune "$pin" "$us"
+                                        TUNED="$pin $us"
+                                    fi
+                                    one "$run" "$name"
+                                    NAMES+=("$name")
+                                done
                             done
                         done
                     done
@@ -534,10 +579,11 @@ done
     [[ -n $RUSTFLAGS ]] && echo && echo "RUSTFLAGS=${RUSTFLAGS% }"
     [[ $NIC_COALESCE_OFF == 1 ]] && echo && echo "NIC interrupt moderation off (NIC_COALESCE_OFF=1)."
     [[ $DRIVERS != tokio ]] && echo && echo "DRIVERS=$DRIVERS (spin: serve --spin)."
+    [[ $CLIENT_DRIVERS != tokio ]] && echo && echo "CLIENT_DRIVERS=$CLIENT_DRIVERS (spin: BENCH_SPIN_CLIENT=1)."
     [[ $LEASES != 0 ]] && echo && echo "LEASES=$LEASES (ms: serve --read-lease; 0 none)."
     [[ $SNAPSHOTS != 0 ]] && echo && echo "SNAPSHOTS=$SNAPSHOTS (entries: BENCH_SNAPSHOT_EVERY; 0 the default)."
     echo && echo "The nodes' builds, by sha256:" && echo && sed 's/^/    /' "$OUT/builds.txt"
-    [[ $PIN$BUSY_POLL != 00 ]] && echo && echo "PIN=$PIN, BUSY_POLL=$BUSY_POLL (auto: 50 µs for spin, 0 for tokio), ROUNDS=$ROUNDS: see tuning.txt."
+    [[ $PIN$BUSY_POLL != 00 ]] && echo && echo "PIN=$PIN, BUSY_POLL=$BUSY_POLL, ROUNDS=$ROUNDS: see tuning.txt."
     if [[ $PROFILE == 1 ]]; then
         echo
         echo "Profiled (PROFILE=1), with frame pointers: a fifth to a third slower, not figures for the guide."

@@ -51,6 +51,8 @@
 //! the clients don't take the nodes' CPUs. The nodes' runs alone, as they're configured:
 //! `BENCH_FSYNC=0` says they `serve --no-fsync`, and `BENCH_TLS_CA=<pem>` that they're over TLS,
 //! their certificates signed by that CA. Not the stages, which are the nodes' metrics.
+//! `BENCH_SPIN_CLIENT=1`, with it, runs the clients on one thread that never sleeps, as `serve --spin`'s
+//! do: for a message's latency on its own, the throughput run being more than one thread's work.
 
 use std::collections::VecDeque;
 use std::io::{self, Read};
@@ -157,8 +159,28 @@ impl Service for Ack {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let spin = std::env::var("BENCH_SPIN_CLIENT").is_ok_and(|s| s == "1");
+    assert!(!spin || std::env::var("BENCH_CLUSTER").is_ok(), "BENCH_SPIN_CLIENT is for a BENCH_CLUSTER's clients");
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if spin {
+        runtime = tokio::runtime::Builder::new_current_thread();
+    }
+    runtime.enable_all().build().unwrap().block_on(async {
+        if spin {
+            // Always ready, so the runtime polls its sockets without ever waiting on them.
+            tokio::spawn(async {
+                loop {
+                    tokio::task::yield_now().await;
+                }
+            });
+        }
+        tables().await;
+    });
+}
+
+/// Every run, and the tables of them.
+async fn tables() {
     let secs = std::env::var("BENCH_SECS").map_or(10, |s| s.parse().expect("BENCH_SECS is a number"));
     let shape = throughput_shape();
     let cpus = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);

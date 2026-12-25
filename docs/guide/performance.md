@@ -47,8 +47,11 @@ commit. The busier the cluster, the bigger the batches.
   `c9gd` (fe7346b, two rounds each): 75 µs to 67 µs p50 a message on its own, p99 89 µs to 79 µs;
   2.79 to 2.92 million messages a second, synced 2.75 to 2.85 million; queries 4.66 million to
   4.73 million. Pinning alone gives the throughput but not the latency. `scripts/aws-bench.sh`
-  pins by default, and busy polls for spinning nodes only, as below (`PIN=0 BUSY_POLL=0` leaves
-  both).
+  pins by default, and busy polls only if asked (`BUSY_POLL=50`).
+
+  Busy polling does nothing for a spinning node (below): the kernel polls the NIC only for a thread
+  that waits on its sockets, and a spinning one never does. On one cluster of `c9gd` (two rounds
+  each), a message on its own took the same with it as without, synced or not.
 
   **But leave busy polling off for a node that syncs its log, as by default, and doesn't spin**
   (below): between one message at a time and full load, it holds some up for milliseconds. On one
@@ -62,8 +65,7 @@ commit. The busier the cluster, the bigger the batches.
   | 500,000 | off | 237–238 µs | 290–291 µs | 340–342 µs |
 
   Off, a message on its own took 4 µs more (147 µs to 151 µs p50), and full load was 1 to 2% less.
-  Not pinned, busy polling did the same to p99.9, though not to p99. A spinning node has no such
-  stalls with it on.
+  Not pinned, busy polling did the same to p99.9, though not to p99.
 
   With `--no-fsync`, not spinning, it's a trade (a41531f, three rounds each, pinned): off, a message
   on its own took 95 µs p50, not 88 to 90, and one of a steady million a second 119 to 120 µs, not
@@ -76,7 +78,7 @@ commit. The busier the cluster, the bigger the batches.
   its own that never sleep: the node on one (`turbofan-node`), its peers' connections on another
   (`turbofan-peer`), its clients' and operators' on the third (`turbofan-client`), each polling
   its sockets and its queue rather than waiting on them. On one cluster of `c9gd`, with moderation
-  off, pinned and busy polling as above (at `80da5bb`, two rounds each), a message on its own took
+  off, pinned and busy polling (at `80da5bb`, two rounds each), a message on its own took
   69 µs to 53 µs p50, a query 66 µs to 51 µs, a synced message 128 µs to 109 µs, a message over
   TLS 71 µs to 55 µs, a fifth off each but the synced; messages and queries a second, TLS and
   fsync too, were 2 to 4% more. The disk still writes on a thread that waits, as it must, and
