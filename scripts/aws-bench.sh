@@ -382,18 +382,14 @@ tune() {
     return 0
 }
 
-# The benchmark's command on the clients' machine, `envs` before it: with PROFILE, its binary run
-# under samply, the profile to `profile` there.
+# The benchmark's command on the clients' machine, `envs` before it: with PROFILE, cargo runs its
+# binary under samply (cargo knows where it is, which changes), the profile to `profile` there.
 bench() {
-    local envs=$1 profile=$2
+    local envs=$1 profile=$2 runner=''
     if [[ $PROFILE == 1 ]]; then
-        # cargo runs a benchmark in its package's directory: so does this.
-        echo ". ~/.cargo/env && cd src/crates/turbofan && export $CARGO_ENV && $envs $PINNED ~/.cargo/bin/samply record \
-            --save-only --unstable-presymbolicate -o $profile -- \
-            \$(ls -t ../../target/release/deps/cluster-* | grep -v '\.d\$' | head -1) --bench"
-    else
-        echo ". ~/.cargo/env && cd src ${CARGO_ENV:+&& export $CARGO_ENV} && $envs $PINNED cargo bench -q -p turbofan --bench cluster --features tls"
+        runner="--config 'target.\"cfg(all())\".runner=\"$HOME_DIR/.cargo/bin/samply record --save-only --unstable-presymbolicate -o $profile --\"'"
     fi
+    echo ". ~/.cargo/env && cd src ${CARGO_ENV:+&& export $CARGO_ENV} && $envs $PINNED cargo bench -q -p turbofan --bench cluster --features tls $runner"
 }
 
 # A profile samply wrote on `host`, `file` there without its extension, to `out` here, and gone
