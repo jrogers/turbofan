@@ -5,6 +5,9 @@ use super::*;
 /// The most a block of records holds: several of the largest, so that little of one goes unused.
 pub(super) const BLOCK_BYTES: usize = 256 << 10;
 const _: () = assert!(BLOCK_BYTES > 3 * codec::MAX_RECORD_BYTES);
+/// How many of the latest blocks a record is looked for in, one by one, before all of them are
+/// searched: those not yet applied, which nearly every lookup is for, may span more than one.
+pub(super) const LATEST_BLOCKS: usize = 4;
 
 /// The log since the snapshot: every entry's term, and the records of the latest. Older records
 /// are on disk only.
@@ -97,10 +100,10 @@ impl Entries {
         if index < self.window_first {
             return None;
         }
-        // Nearly always one of the latest.
-        let block = match self.blocks.back() {
-            Some(last) if last.first <= index => last,
-            _ => &self.blocks[self.blocks.partition_point(|block| block.first <= index).checked_sub(1)?],
+        let latest = self.blocks.iter().rev().take(LATEST_BLOCKS).find(|block| block.first <= index);
+        let block = match latest {
+            Some(block) => block,
+            None => &self.blocks[self.blocks.partition_point(|block| block.first <= index).checked_sub(1)?],
         };
         block.record(index)
     }

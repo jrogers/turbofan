@@ -1,4 +1,4 @@
-use super::entries::BLOCK_BYTES;
+use super::entries::{BLOCK_BYTES, LATEST_BLOCKS};
 use super::*;
 
 const MS: u64 = 1_000_000;
@@ -2068,9 +2068,10 @@ fn records_in_blocks_are_a_list_of_records() {
     // The first entry's index, that of the first record in memory, and every record from then on.
     let (mut first, mut window_first, mut model) = (1, 1, VecDeque::<Vec<u8>>::new());
     let mut blocks_max = 0;
-    for _ in 0..4000 {
+    for _ in 0..20_000 {
         let last = window_first + crate::widen(model.len()) - 1;
-        match below(20) {
+        // Appended far more often than cut, for a log of many blocks.
+        match below(150) {
             0 => {
                 let index = first + below(last + 2 - first);
                 log.truncate_from(index);
@@ -2117,7 +2118,7 @@ fn records_in_blocks_are_a_list_of_records() {
         assert!(log.blocks.len() <= 2 * (log.bytes / BLOCK_BYTES) + 3, "{} blocks", log.blocks.len());
         blocks_max = blocks_max.max(log.blocks.len());
     }
-    assert!(blocks_max > 3, "of several blocks: {blocks_max}");
+    assert!(blocks_max > 2 * LATEST_BLOCKS, "of many blocks: {blocks_max}");
 }
 
 /// A block is filled to its limit and no further, and never grows, which would copy it; a snapshot

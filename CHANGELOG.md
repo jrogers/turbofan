@@ -4,6 +4,13 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
+## Unreleased
+
+### Changed
+
+- A record not yet applied is found faster in the log in memory: under load it was often not in the
+  latest block, the only one tried before all of them were searched.
+
 ## 0.15.1 (2026-12-25)
 
 ### Changed
