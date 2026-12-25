@@ -86,7 +86,7 @@ use std::time::Duration;
 use turbofan::client::{self, Client};
 use turbofan::codec::{self, Record};
 use turbofan::driver::Slewed;
-use turbofan::log::{DirChange, FILL, Log, MAX_SEGMENT_BYTES};
+use turbofan::log::{DirChange, Log, MAX_SEGMENT_BYTES, filler, is_filler};
 use turbofan::meta::{Meta, MetaFile};
 use turbofan::node::{self, ConnId, Node, SaveSnapshot};
 use turbofan::pipeline::{Batch, Pipeline};
@@ -724,6 +724,7 @@ impl Disk {
         // The filler ahead of the records, which a crash leaves, isn't damage.
         let damaged = std::mem::take(&mut self.torn) || self.rotten_record.is_some();
         assert!(doubted || damaged || !log.in_doubt(), "a log neither torn nor rotten doubts itself");
+        assert!(self.rotten_record.is_none() || log.in_doubt(), "a rotten record isn't taken for a write cut off");
         // Damage looks like a torn write: the log is cut there, with nothing said, and doubted.
         let mut cut = false;
         if let Some(rotten) = self.rotten_record.take() {
@@ -832,13 +833,20 @@ impl Disk {
     /// Power lost partway through appending `records`: the first `whole` reach the disk, and
     /// some of the next one's bytes after them; or, now and then, the disk keeping later pages
     /// and losing an earlier, the next one's with the rest of it garbage (every byte changed:
-    /// zeros could match its own), and the ones after it whole. Returns whether it was that.
+    /// zeros could match its own), and the ones after it whole. Or, as often as not, each of the
+    /// write's sectors reaches it or doesn't ([`Disk::tear_sectors`]). Returns whether whole records
+    /// followed garbage.
     fn tear(&mut self, records: &[Record<'_>], whole: usize, rng: &mut Rng) -> bool {
         let (log, _) = self.files.as_mut().expect("open while its node runs");
         let bytes: Vec<u8> = records[..whole].iter().copied().flat_map(encode).collect();
         log.append(&bytes).unwrap();
         self.log.extend(records[..whole].iter().copied().map(encode));
         self.lose_power();
+        // Not with a record rotten, which the records expected of the log go by.
+        if self.rotten_record.is_none() && rng.one_in(2) {
+            self.tear_sectors(&records[whole..], rng);
+            return false;
+        }
         let mut torn = encode(records[whole]);
         let cut = 1 + usize::try_from(rng.below(torn.len() as u64 - 1)).unwrap();
         let later = whole + 1 < records.len() && rng.one_in(2);
@@ -848,14 +856,44 @@ impl Disk {
         } else {
             torn.truncate(cut);
         }
-        let (first, path) = self.segments().pop().unwrap();
-        // Where the segment's records end, over the filler after them, if any.
-        let end: usize = self.log[usize::try_from(first - self.first).unwrap()..].iter().map(Vec::len).sum();
+        let (end, path) = self.end();
         let mut bytes = std::fs::read(&path).unwrap();
-        bytes.resize(bytes.len().max(end + torn.len()), FILL);
+        // Over the filler after the records, if any.
+        bytes.resize(bytes.len().max(end + torn.len()), 0);
         bytes[end..end + torn.len()].copy_from_slice(&torn);
         std::fs::write(&path, bytes).unwrap();
         later
+    }
+
+    /// Power lost writing `records` over filler, some of their sectors reaching the disk: the log
+    /// has what of them is whole up to the first that isn't.
+    fn tear_sectors(&mut self, records: &[Record<'_>], rng: &mut Rng) {
+        const SECTOR_BYTES: usize = 512;
+        let written: Vec<u8> = records.iter().copied().flat_map(encode).collect();
+        let (end, path) = self.end();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let to = end + written.len();
+        if bytes.len() < to {
+            bytes.extend_from_slice(filler(bytes.len(), to - bytes.len()));
+        }
+        let mut at = end;
+        while at < to {
+            let next = to.min((at / SECTOR_BYTES + 1) * SECTOR_BYTES);
+            if rng.one_in(2) {
+                bytes[at..next].copy_from_slice(&written[at - end..next - end]);
+            }
+            at = next;
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let before = self.log.len();
+        self.reread();
+        assert!((before..=before + records.len()).contains(&self.log.len()), "what was written before is kept");
+    }
+
+    /// Where the records of the segment being appended to end, and its file.
+    fn end(&self) -> (usize, std::path::PathBuf) {
+        let (first, path) = self.segments().pop().unwrap();
+        (self.log[usize::try_from(first - self.first).unwrap()..].iter().map(Vec::len).sum(), path)
     }
 
     /// Syncs the log, as the driver does after each write.
@@ -932,7 +970,7 @@ impl Disk {
                 self.log.push(bytes[at..at + len].to_vec());
                 at += len;
             }
-            if bytes[at..].iter().any(|&byte| byte != FILL) {
+            if !is_filler(at, &bytes[at..]) {
                 break;
             }
         }

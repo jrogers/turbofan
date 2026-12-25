@@ -261,7 +261,7 @@ A query reads the state without logging anything (Raft's ReadIndex, `raft/reads.
 
 | What | Where | How it survives a crash |
 |---|---|---|
-| The log | `log.rs` | Records in segment files named by their first index, synced once a batch by default (`Fsync::EachBatch`, group commit), over filler put ahead of them (a byte that begins no record), so that a small sync needn't wait for the file to grow; the filler goes as a segment is closed, or the node stops, and what a crash leaves of it isn't damage. With `Fsync::Never` (`serve --no-fsync`), not: a crashed process loses nothing, and the other nodes' copies cover a machine lost; a majority losing power together may lose committed entries. It's still synced behind the writes, every 4 MiB, on a thread nothing waits for: else the OS lets unwritten data pile up, then stalls every write for seconds while it writes it out. On open, the log is truncated at its first damaged record (a torn write, or rot: they look the same), or a gap between segments, and doubted. Damage found as the node runs stops it, to be replaced. |
+| The log | `log.rs` | Records in segment files named by their first index, synced once a batch by default (`Fsync::EachBatch`, group commit), over filler put ahead of them (noise that begins no record), so that a small sync needn't wait for the file to grow; the filler goes as a segment is closed, or the node stops, and what a crash leaves of it isn't damage. With `Fsync::Never` (`serve --no-fsync`), not: a crashed process loses nothing, and the other nodes' copies cover a machine lost; a majority losing power together may lose committed entries. It's still synced behind the writes, every 4 MiB, on a thread nothing waits for: else the OS lets unwritten data pile up, then stalls every write for seconds while it writes it out. On open, the log is truncated at its first damaged record (a torn write, or rot: they look the same), or a gap between segments, and doubted. Damage found as the node runs stops it, to be replaced. |
 | Term and vote | `meta.rs` | Two fixed slots, written alternately and synced, each with a generation and a checksum: a torn write leaves the other whole. |
 | Snapshots | `snapshot.rs` | Written to a temporary file, synced, renamed, then the directory synced: the old one or the new one, whole. A checksum covers the bytes and the members. |
 
@@ -269,8 +269,10 @@ The node keeps every entry's term in memory, and the records of the entries not 
 a window of the latest applied (`log_window_bytes`). A follower further behind gets records read
 back from disk, or the latest snapshot, in chunks.
 
-**Doubt.** Bit rot looks like a torn write, so the records dropped from the damage on may have been
-acknowledged. The node then doubts its log, durably (a `doubt` file), and its votes say so. An
+**Doubt.** A torn write over filler is told by the filler still in it: a disk writes a sector whole or
+not at all, so a record with one of filler in it was never whole, nor synced, nor acknowledged, and
+goes with no doubt. That trusts the disk to keep what it said it synced. Otherwise bit rot looks
+like a torn write, so the records dropped from the damage on may have been acknowledged. The node then doubts its log, durably (a `doubt` file), and its votes say so. An
 election needs one vote more than a majority for each voter in doubt, so the voters still include
 one that holds any committed entry, however much this one dropped: capped at every member from
 three voters, not below, where the dropped tail may have added the voter that holds it. The doubt ends once the node holds an entry or snapshot of a

@@ -14,12 +14,16 @@
 //! written before anything is truncated. However much was dropped, the doubt keeps elections
 //! safe, and the node catches up from the others rather than refusing to start.
 //!
-//! A synced log is written over filler, [`FILL`], put ahead of it a stretch at a time: a sync of
+//! A synced log is written over [`filler`], put ahead of it a stretch at a time: a sync of
 //! bytes a file already has waits for them alone, where one of a file that grew waits for the
 //! filesystem's journal too (on ext4, on NVMe, 17 µs and 49). What's left of it is cut off as a
 //! segment is closed, and as the log is; after a crash, filler to a segment's end is where its
 //! records end, not damage. It isn't zeros, which are what a disk that lost a write may read as:
 //! those are damage still.
+//!
+//! Filler also tells a write that power cut off from rot, where any of it is left in the write: a
+//! record with a sector of filler still in it was never whole on the disk, so no sync after it
+//! finished, and nothing from it on was acknowledged. It goes with no doubt (`unfinished`).
 //!
 //! [`Log::read`] reads records back, for a follower that's behind what the node keeps in memory,
 //! and checks them: damage is an error there too, never served.
@@ -27,9 +31,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{LazyLock, mpsc};
 
-use crate::codec::{CodecError, MAX_RECORD_BYTES, Record};
+use crate::codec::{CHECKSUM_START, CodecError, MAX_RECORD_BYTES, RECORD_HEADER, Record, checksum_on};
 use crate::drive_flush::DriveFlush;
 use crate::raft::Entries;
 
@@ -41,19 +45,30 @@ pub const MAX_SEGMENT_BYTES: u64 = 64 << 20;
 /// write wait while it writes it out: for seconds on a slow disk, on every node that shares it.
 const FLUSH_BEHIND_BYTES: u64 = 4 << 20;
 
-/// The byte a segment is filled with past its records: as a record's length, over
-/// [`MAX_RECORD_BYTES`], so never the start of one.
-pub const FILL: u8 = 0xa5;
-// Its top byte alone makes it 16 MiB or more.
-const _: () = assert!(FILL > 0 && MAX_RECORD_BYTES < 1 << 24);
+/// What a disk writes whole or not at all, at least: a write cut off leaves each as it was or as
+/// it was to be.
+const SECTOR_BYTES: usize = 512;
+
+/// Filler left where a record should be is told by this much of it at the least: less could be the
+/// record's own bytes by chance.
+const MIN_FILLER_BYTES: usize = 8;
+
+const _: () = assert!(MAX_FILLER_BYTES.is_multiple_of(SECTOR_BYTES));
 
 /// How much filler is put ahead of the records at a time. The write that does it waits for the
-/// journal and for this much more, about 0.1 ms on NVMe: one in 2,000 of a message each.
-const FILL_BYTES: usize = 256 << 10;
+/// journal and for this much more. More at a time and the wait is longer, for all that arrive
+/// meanwhile: on c9gd, synced, at a steady 100,000 messages a second, p99.9 was 209 µs with 64 KiB,
+/// 285 with 256, and 241 with none. Less and it's oftener: of messages on their own, with 64 KiB one in
+/// some 560 waits, and p99.9 is 178 µs, not 111 with 256, nor 151 with none.
+const FILL_BYTES: usize = 64 << 10;
 
 /// A write of more than this share of [`FILL_BYTES`] puts none ahead: under load, records are
 /// written in batches that make little of the journal's wait, and would each be written twice.
-const FILL_SHARE: usize = 16;
+const FILL_SHARE: usize = 4;
+
+/// The most [`filler`] gives at once: over what's put ahead at a time, and a record.
+pub const MAX_FILLER_BYTES: usize = 256 << 10;
+const _: () = assert!(FILL_BYTES <= MAX_FILLER_BYTES && MAX_RECORD_BYTES <= MAX_FILLER_BYTES);
 
 /// Whether the log is synced to disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,7 +103,7 @@ pub struct Log {
     file: File,
     /// Where the segment's records end, and the next is written.
     file_len: u64,
-    /// Where the segment's file ends: past `file_len`, it's [`FILL`].
+    /// Where the segment's file ends: past `file_len`, it's [`filler`].
     filled_to: u64,
     /// How much filler is put ahead at a time: [`FILL_BYTES`], or none if the log isn't synced.
     fill_bytes: usize,
@@ -189,8 +204,10 @@ impl Log {
                 each(record.expect("scanned"));
             }
             file_len = crate::widen(valid);
-            if bytes[valid..].iter().any(|&byte| byte != FILL) {
-                (damaged, kept) = (true, i + 1);
+            if !is_filler(valid, &bytes[valid..]) {
+                // One closed was synced before the next was made: whatever's wrong with it is damage.
+                damaged = i + 1 < segments.len() || !unfinished(&bytes, valid);
+                kept = i + 1;
                 break;
             }
         }
@@ -199,7 +216,7 @@ impl Log {
             cut_segments(dir, &mut segments, kept, sync)?;
         }
         let file = OpenOptions::new().write(true).open(segment_path(dir, segments[kept - 1]))?;
-        // Drops the damage and what follows it, or the filler a crash left.
+        // Drops the damage and what follows it, or what a crash left: a write cut off, and filler.
         file.set_len(file_len)?;
         if sync {
             file.sync_all()?;
@@ -346,9 +363,9 @@ impl Log {
 
     /// Puts filler ahead of the records, which then end the file. The next sync has it too.
     fn fill(&mut self) -> io::Result<()> {
-        static FILLER: [u8; FILL_BYTES] = [FILL; FILL_BYTES];
         assert_eq!(self.filled_to, self.file_len, "no filler left");
-        self.file.write_all(&FILLER[..self.fill_bytes])?;
+        let at = usize::try_from(self.file_len).expect("a segment is far under usize's most");
+        self.file.write_all(filler(at, self.fill_bytes))?;
         self.file.seek(SeekFrom::Start(self.file_len))?;
         self.filled_to += crate::widen(self.fill_bytes);
         Ok(())
@@ -659,6 +676,77 @@ fn scan(bytes: &[u8], next_index: &mut u64) -> usize {
     at
 }
 
+/// The bytes a segment is filled with past its records, `len` of them from its byte `at`: noise, the
+/// same in each sector, so that no message has a stretch of it but by design, and no record starts
+/// with it.
+///
+/// # Panics
+///
+/// If `len` is over [`MAX_FILLER_BYTES`].
+#[must_use]
+pub fn filler(at: usize, len: usize) -> &'static [u8] {
+    static FILLER: LazyLock<Vec<u8>> = LazyLock::new(|| {
+        // Splitmix64, from an arbitrary seed: it's in files, so it never changes.
+        let mut state = 0x7475_7262_6f66_616e_u64;
+        let word = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)).to_le_bytes()
+        };
+        let sector: Vec<u8> = std::iter::repeat_with(word).take(SECTOR_BYTES / 8).flatten().collect();
+        sector.repeat(MAX_FILLER_BYTES / SECTOR_BYTES + 1)
+    });
+    &FILLER[at % SECTOR_BYTES..][..len]
+}
+
+/// Whether `bytes`, at `at` in their segment, are filler.
+#[must_use]
+pub fn is_filler(at: usize, bytes: &[u8]) -> bool {
+    // Whole sectors to a chunk, so each starts as the first does.
+    bytes.chunks(MAX_FILLER_BYTES).all(|chunk| chunk == filler(at, chunk.len()))
+}
+
+/// Whether the record at `at` in `segment`, the first that isn't whole, was never written whole, the
+/// power cut partway: if so neither it nor what follows was synced, as a batch is written and synced
+/// before the next is written, and so none was acknowledged. Told by filler where the record's
+/// bytes would be, which a disk that keeps what it synced can't have there otherwise: rot doesn't
+/// make filler. False when in doubt.
+///
+/// A record that rotted may only seem to have filler in it, its length now reaching past its end:
+/// so its length is checked, by looking for an end that its checksum, which doesn't cover its
+/// length, agrees with.
+fn unfinished(segment: &[u8], at: usize) -> bool {
+    let bytes = &segment[at..];
+    let is_left = |from: usize, to: usize| to - from >= MIN_FILLER_BYTES && is_filler(at + from, &bytes[from..to]);
+    // Not even its start was written.
+    if bytes.len() >= MIN_FILLER_BYTES && is_left(0, MIN_FILLER_BYTES) {
+        return true;
+    }
+    let Some(header) = bytes.get(..RECORD_HEADER) else { return false };
+    let len = 4 + usize::try_from(u32::from_le_bytes(header[..4].try_into().expect("four bytes"))).expect("fits");
+    if !(RECORD_HEADER..=MAX_RECORD_BYTES).contains(&len) {
+        return false;
+    }
+    let end = len.min(bytes.len());
+    // The first sector of it, past the one it starts in, that's still filler.
+    let next = SECTOR_BYTES - at % SECTOR_BYTES;
+    let left = (next..end).step_by(SECTOR_BYTES).find(|&from| is_left(from, end.min(from + SECTOR_BYTES)));
+    let Some(left) = left else { return false };
+    // What was written goes up to it: records that ended short of it have filler between.
+    if left >= MIN_FILLER_BYTES && is_left(left - MIN_FILLER_BYTES, left) {
+        return false;
+    }
+    let sum = u64::from_le_bytes(header[4..12].try_into().expect("eight bytes"));
+    let summed = &bytes[12..left.max(12)];
+    let mut hash = CHECKSUM_START;
+    !summed.iter().any(|&byte| {
+        hash = checksum_on(hash, &[byte]);
+        hash == sum
+    })
+}
+
 fn list_segments(dir: &Path) -> io::Result<Vec<u64>> {
     let mut segments = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -723,7 +811,7 @@ pub(crate) fn test_records(first: u64, n: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{self, RECORD_HEADER};
+    use crate::codec;
 
     fn indices(bytes: &[u8]) -> Vec<u64> {
         codec::records(bytes).map(|r| r.unwrap().index).collect()
@@ -1199,33 +1287,187 @@ mod tests {
         assert_eq!(fs::metadata(segment_path(dir.path(), 1)).unwrap().len(), log.file_len);
     }
 
-    /// Power lost writing over the filler: any part of a record there is damage, as is anything
-    /// after the records but filler, zeros above all, which a lost write may read as.
+    /// The segment with `whole` records and `tail` after them, opened: whether it's in doubt,
+    /// having found those records alone.
+    fn doubts(whole: &[u8], tail: &[u8]) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(segment_path(dir.path(), 1), [whole, tail].concat()).unwrap();
+        let (log, found) = open(dir.path());
+        assert_eq!(found, indices(whole));
+        assert_eq!(fs::metadata(segment_path(dir.path(), 1)).unwrap().len(), crate::widen(whole.len()));
+        log.in_doubt()
+    }
+
+    /// After the records, filler is no damage, however little of it, nor with rot further on. Zeros
+    /// are, which a lost write may read as.
     #[test]
-    fn anything_but_filler_after_the_records_is_damage() {
-        let (whole, torn) = (test_records(1, 2), test_records(3, 1));
-        let opened = |tail: &[u8]| {
-            let dir = tempfile::tempdir().unwrap();
-            fs::write(segment_path(dir.path(), 1), [&whole, tail].concat()).unwrap();
-            let (log, found) = open(dir.path());
-            assert_eq!(fs::metadata(segment_path(dir.path(), 1)).unwrap().len(), crate::widen(whole.len()));
-            (found, log.in_doubt())
-        };
-        for cut in 1..torn.len() {
-            let tail = [&torn[..cut], &[FILL; 100]].concat();
-            assert_eq!(opened(&tail), (vec![1, 2], true), "cut at {cut}");
+    fn filler_after_the_records_is_not_damage_and_zeros_are() {
+        let whole = test_records(1, 2);
+        for len in [1, 3, 4, 100, 2 * SECTOR_BYTES] {
+            assert!(!doubts(&whole, filler(whole.len(), len)), "{len} of filler");
+            assert!(doubts(&whole, &vec![0; len]), "{len} zeros");
         }
-        for (tail, doubt) in [([FILL; 100], false), ([0; 100], true)] {
-            assert_eq!(opened(&tail), (vec![1, 2], doubt));
+        for (at, doubt) in [(0, true), (7, true), (8, false), (99, false)] {
+            let mut tail = filler(whole.len(), 100).to_vec();
+            tail[at] ^= 1;
+            assert_eq!(doubts(&whole, &tail), doubt, "at {at}");
         }
-        for at in [0, 50, 99] {
-            let mut tail = [FILL; 100];
-            tail[at] = 0;
-            assert_eq!(opened(&tail), (vec![1, 2], true), "at {at}");
+    }
+
+    /// Logs have it in them, so its bytes never change.
+    #[test]
+    fn filler_is_what_it_always_was() {
+        assert_eq!(codec::checksum(filler(0, SECTOR_BYTES)), 0x3ee9_7cf8);
+        assert_eq!(filler(3 * SECTOR_BYTES + 5, 20), &filler(0, 25)[5..], "the same in each sector");
+        let long = filler(7, MAX_FILLER_BYTES).iter().chain(filler(7, SECTOR_BYTES)).copied().collect::<Vec<_>>();
+        assert!(is_filler(7, &long), "longer than is given at once");
+        assert!(!is_filler(8, &long));
+    }
+
+    /// Less filler than tells it from a record's own bytes leaves doubt: the end of a record, in a
+    /// sector never written.
+    #[test]
+    fn too_little_filler_to_tell_is_doubted() {
+        for left in 1..20 {
+            let record = sized(&[SECTOR_BYTES - RECORD_HEADER + left]);
+            let segment = [&record[..SECTOR_BYTES], filler(0, 2 * SECTOR_BYTES)].concat();
+            assert_eq!(unfinished(&segment, 0), left >= MIN_FILLER_BYTES, "{left} bytes of it");
         }
-        for short in 1..4 {
-            assert_eq!(opened(&vec![FILL; short]), (vec![1, 2], false), "less than a length");
+    }
+
+    /// Rot in both a record's length, now reaching into the filler, and its payload, so that no end
+    /// agrees with its checksum: doubted still, as filler follows it short of a sector's end.
+    #[test]
+    fn a_record_rotten_twice_is_doubted() {
+        for size in [100, 700, 1100] {
+            let mut segment = sized(&[size]);
+            let end = segment.len();
+            segment.extend_from_slice(filler(end, 8 * SECTOR_BYTES));
+            segment[..4].copy_from_slice(&3000_u32.to_le_bytes());
+            segment[RECORD_HEADER + 3] ^= 1;
+            assert!(!unfinished(&segment, 0), "{size}");
         }
+    }
+
+    /// No record starts with filler, wherever it starts.
+    #[test]
+    fn filler_starts_no_record() {
+        for at in 0..SECTOR_BYTES {
+            assert!(!matches!(Record::decode(filler(at, MAX_RECORD_BYTES)), Ok(Some(_))), "at {at}");
+        }
+    }
+
+    /// Records of these payloads' sizes, from 1.
+    fn sized(sizes: &[usize]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (index, &size) in (1..).zip(sizes) {
+            let payload: Vec<u8> = (0..size).map(|i| u8::try_from((i * 7 + size) % 251).unwrap()).collect();
+            Record { term: 3, index, payload: &payload }.encode_into(&mut out);
+        }
+        out
+    }
+
+    /// Logs of small records and big, ending in a sector and at its end: as written, then filler.
+    fn filled_logs() -> Vec<(Vec<u8>, usize)> {
+        let to_sector_end = 3 * SECTOR_BYTES - 2 * RECORD_HEADER - 700;
+        [&[64; 9][..], &[700, 20, 1500], &[3000], &[10, 600, 0, 0, 40], &[700, to_sector_end]]
+            .into_iter()
+            .map(|sizes| {
+                let mut bytes = sized(sizes);
+                let end = bytes.len();
+                bytes.extend_from_slice(filler(end, 8 * SECTOR_BYTES));
+                (bytes, end)
+            })
+            .collect()
+    }
+
+    /// Whether opening `segment` would lose a record of the `end` bytes synced of it, and with no
+    /// doubt: never to be.
+    fn loses_quietly(segment: &[u8], end: usize) -> bool {
+        let valid = scan(segment, &mut 1);
+        valid < end && (is_filler(valid, &segment[valid..]) || unfinished(segment, valid))
+    }
+
+    /// Rot in a synced log is always doubted: any bit of it flipped, a length's above all, which
+    /// may then reach into the filler; or any sector zeroed, or with another's bytes, or noise.
+    #[test]
+    fn rot_is_never_taken_for_a_write_cut_off() {
+        for (written, end) in filled_logs() {
+            for bit in 0..end * 8 {
+                let mut segment = written.clone();
+                segment[bit / 8] ^= 1 << (bit % 8);
+                assert!(!loses_quietly(&segment, end), "bit {bit} of {end} bytes");
+            }
+            for sector in (0..end).step_by(SECTOR_BYTES) {
+                let noise: Vec<u8> = (0..SECTOR_BYTES).map(|i| u8::try_from((i * i + sector) % 253).unwrap()).collect();
+                for bad in [&[0; SECTOR_BYTES][..], &noise, &written[..SECTOR_BYTES]] {
+                    let mut segment = written.clone();
+                    segment[sector..sector + SECTOR_BYTES].copy_from_slice(bad);
+                    assert!(!loses_quietly(&segment, end), "the sector at {sector} of {end} bytes");
+                }
+            }
+        }
+    }
+
+    /// Every way a write over filler can be cut off, each of its sectors written or not: what was
+    /// synced before it is kept, and the log isn't doubted, but where what's left of a record in its
+    /// last sector is too little to tell.
+    #[test]
+    fn a_write_cut_off_over_filler_is_not_doubted() {
+        let (mut quiet, mut doubted) = (0, 0);
+        for (written, end) in filled_logs() {
+            for synced in codec::records(&written[..end]).scan(0, |at, r| {
+                let start = *at;
+                *at += RECORD_HEADER + r.unwrap().payload.len();
+                Some(start)
+            }) {
+                let first = synced / SECTOR_BYTES;
+                let sectors = end.div_ceil(SECTOR_BYTES) - first;
+                for made in 0..1_usize << sectors {
+                    let mut segment = written.clone();
+                    segment[synced..].copy_from_slice(filler(synced, written.len() - synced));
+                    for i in (0..sectors).filter(|i| made >> i & 1 == 1) {
+                        let at = (first + i) * SECTOR_BYTES;
+                        segment[at..at + SECTOR_BYTES].copy_from_slice(&written[at..at + SECTOR_BYTES]);
+                    }
+                    let valid = scan(&segment, &mut 1);
+                    assert!(valid >= synced, "what was synced is kept");
+                    if is_filler(valid, &segment[valid..]) || unfinished(&segment, valid) {
+                        quiet += 1;
+                    } else {
+                        doubted += 1;
+                    }
+                }
+            }
+        }
+        assert!(quiet > 20 * doubted, "{quiet} not doubted, {doubted} doubted");
+    }
+
+    /// A message of filler doesn't make rot elsewhere in its record look like a write cut off,
+    /// unless it's this version's filler, in its place: one of another place is just bytes.
+    #[test]
+    fn a_message_like_filler_is_doubted_when_it_rots() {
+        for shift in 1..SECTOR_BYTES {
+            let mut segment = Vec::new();
+            Record { term: 1, index: 1, payload: filler(RECORD_HEADER + shift, 1500) }.encode_into(&mut segment);
+            let end = segment.len();
+            segment.extend_from_slice(filler(end, SECTOR_BYTES));
+            segment[RECORD_HEADER - 1] ^= 1;
+            assert!(!loses_quietly(&segment, end), "shifted {shift}");
+        }
+    }
+
+    /// A segment closed was synced: a write cut off in one can't be, and is damage.
+    #[test]
+    fn a_write_cut_off_before_the_last_segment_is_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let cut = [&sized(&[2000])[..SECTOR_BYTES], filler(0, 4 * SECTOR_BYTES)].concat();
+        fs::write(segment_path(dir.path(), 1), &cut).unwrap();
+        assert!(!open(dir.path()).0.in_doubt(), "the last");
+        fs::write(segment_path(dir.path(), 1), &cut).unwrap();
+        fs::write(segment_path(dir.path(), 2), test_records(2, 1)).unwrap();
+        let (log, found) = open(dir.path());
+        assert_eq!((found, log.in_doubt()), (vec![], true));
     }
 
     /// A log cut back, or started again, has no filler of what it was: a crash finds its records.

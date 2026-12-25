@@ -8,18 +8,18 @@ a patch version (0.1.1) doesn't.
 
 ### Changed
 
-- A synced log is written over filler put ahead of it, 256 KiB at a time, so that a small batch's
-  sync no longer waits for the filesystem to record that the file grew. On AWS `c9gd`, on ext4, a
-  synced message on its own takes 84 µs p50 with `--spin`, not 117, and 105 without, not 139; at a
-  steady 500,000 a second, 117 and not 203. On EBS (gp3), on its own, 0.93 ms and not 2.7. The most
-  messages a second are about 1% fewer on NVMe, the same on EBS; and p99.9 at a steady 100,000 a second is
-  higher, 0.27 ms and not 0.22 to 0.26, a write in some thousands putting the filler there.
+- A synced log is written over filler put ahead of it, 64 KiB at a time, so that a small batch's
+  sync no longer waits for the filesystem to record that the file grew. On AWS `c9gd`, on ext4, with
+  `--spin`, a synced message on its own takes 96 µs p50, not 129; at a steady 500,000 a second, 130 and
+  not 220, and p99.9 at a steady 100,000 is 209 µs, not 241. On EBS (gp3), one on its own takes 0.93 ms,
+  not 2.7. The most messages a second are the same. Of messages on their own, one in some 560 puts more
+  filler there: p99.9 is 178 µs, not 151, and p99 103, not 146.
 - A crashed node's log may end in that filler, which 0.15.2 and before take for damage: going back to
   one, stop each node rather than kill it, one at a time (see `docs/WIRE.md`).
-- A node that loses power partway through writing its log is likelier to doubt it when it starts,
-  since a write no longer waits for the file to grow to be seen. A cluster of three or more then
-  needs every voter back to elect a leader; one of one or two, an operator (see the guide's *A log in
-  doubt*).
+- A node that lost power partway through writing its log no longer doubts it when it starts, where it
+  can tell the write was cut off by the filler left in it, as it mostly can: after a power cut, a
+  cluster needs every voter back, or one of one or two voters an operator, more rarely (see the
+  guide's *A log in doubt*).
 - The guide no longer advises busy polling for a spinning node, for which it does nothing.
 
 ## 0.15.2 (2026-12-25)

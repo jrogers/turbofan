@@ -95,7 +95,7 @@ commit. The busier the cluster, the bigger the batches.
   queries', the one thread full; the node on one and every connection on another, an eighth of
   the TLS messages', that thread encrypting both the leader's appends and its replies.
 - **fsync.** By default every batch waits for the disk: on a local NVMe drive a little, on
-  network storage a lot. The log is written over filler put ahead of it, 256 KiB at a time, so that
+  network storage a lot. The log is written over filler put ahead of it, 64 KiB at a time, so that
   a small batch's sync needn't wait for the filesystem to record that the file grew: on `c9gd`, on
   ext4, 128 bytes and their sync took 17 µs p50 like that, and 49 as a file grew; a synced message on its own
   took 84 µs p50 spinning, not 117, and on EBS 0.93 ms, not 2.7 (one cluster, three rounds each). (A filesystem that
