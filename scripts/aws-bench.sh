@@ -34,13 +34,13 @@
 #   PIN          1 (the default): on every machine the interrupts on CPU 0 (irqbalance stopped), and
 #                the nodes and the benchmark on the other CPUs, away from them; 0 leaves both to the
 #                kernel and irqbalance. "0 1": each run both ways, in turn.
-#   BUSY_POLL    50 (the default): µs the kernel busy-polls the NIC for a socket with nothing to read
-#                (net.core.busy_poll, for epoll, as tokio waits; net.core.busy_read), on every
-#                machine; 0 none. Several, space-separated: each run with each. With PIN, on c9gd,
-#                8 µs off a request on its own and 3 to 5% more a second (the guide's chapter).
-#                PIN=0 BUSY_POLL=0 leaves the machines as they started. It stalls synced tokio
-#                nodes at a steady rate (RATES): p99.9 3.4 ms at 100,000/s, 0.27 with 0. Still the
-#                default, so that runs compare with those before.
+#   BUSY_POLL    µs the kernel busy-polls the NIC for a socket with nothing to read (net.core.busy_poll,
+#                for epoll, as tokio waits; net.core.busy_read), on every machine; 0 none. auto (the
+#                default): as the guide's chapter advises, 50 for spin nodes and 0 for tokio's, whose
+#                slowest messages it holds up for milliseconds (synced, at a steady 100,000/s: p99.9
+#                3.4 ms, 0.27 without). It was 50 for both until 0.15.2: BUSY_POLL=50 compares with
+#                those runs. Several, space-separated: each run with each. PIN=0 BUSY_POLL=0 leaves
+#                the machines as they started.
 #   DRIVERS      tokio: how the nodes run, each remote run with each, space-separated: tokio (its
 #                multi-threaded runtime) or spin (serve --spin: three threads that never sleep). A
 #                run's table is <run>-<driver>.md where DRIVERS has both; local is in-process, so it
@@ -75,7 +75,7 @@ MAX_MINUTES=${MAX_MINUTES:-180}
 RUNS=${RUNS:-local nvme nvme-fsync nvme-tls nvme-tls-fsync ebs-fsync}
 PROFILE=${PROFILE:-0}
 NIC_COALESCE_OFF=${NIC_COALESCE_OFF:-1}
-PIN=${PIN:-1} BUSY_POLL=${BUSY_POLL:-50} ROUNDS=${ROUNDS:-1} DRIVERS=${DRIVERS:-tokio}
+PIN=${PIN:-1} BUSY_POLL=${BUSY_POLL:-auto} ROUNDS=${ROUNDS:-1} DRIVERS=${DRIVERS:-tokio}
 LEASES=${LEASES:-0} BUILDS=${BUILDS:-HEAD} SNAPSHOTS=${SNAPSHOTS:-0} RATES=${RATES:-}
 [[ -z $RATES || $RATES =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || { echo "RATES are msgs/s, comma-separated, not $RATES" >&2; exit 2; }
 for n in $SNAPSHOTS; do [[ $n =~ ^(0|[1-9][0-9]*)$ ]] || { echo "SNAPSHOTS are in entries, not $n" >&2; exit 2; }; done
@@ -88,7 +88,7 @@ done
 for ms in $LEASES; do [[ $ms =~ ^[0-9]+$ ]] || { echo "LEASES are in ms, not $ms" >&2; exit 2; }; done
 for driver in $DRIVERS; do [[ $driver == tokio || $driver == spin ]] || { echo "DRIVERS are tokio or spin, not $driver" >&2; exit 2; }; done
 for pin in $PIN; do [[ $pin == 0 || $pin == 1 ]] || { echo "PIN is 0, 1 or both, not $pin" >&2; exit 2; }; done
-for us in $BUSY_POLL; do [[ $us =~ ^[0-9]+$ ]] || { echo "BUSY_POLL is in µs, not $us" >&2; exit 2; }; done
+for us in $BUSY_POLL; do [[ $us =~ ^(auto|[0-9]+)$ ]] || { echo "BUSY_POLL is in µs, or auto, not $us" >&2; exit 2; }; done
 [[ $ROUNDS =~ ^[1-9][0-9]*$ ]] || { echo "ROUNDS is a count, not $ROUNDS" >&2; exit 2; }
 [[ $NIC_COALESCE_OFF == 0 || $NIC_COALESCE_OFF == 1 ]] || { echo "NIC_COALESCE_OFF is 0 or 1" >&2; exit 2; }
 [[ $PROFILE == 0 || $PROFILE == 1 ]] || { echo "PROFILE is 0 or 1, not $PROFILE" >&2; exit 2; }
@@ -479,11 +479,11 @@ one() {
 }
 
 NAMES=()
+# The PIN and busy polling the machines have, once tuned.
+TUNED=''
 for round in $(seq "$ROUNDS"); do
     for pin in $PIN; do
         for us in $BUSY_POLL; do
-            # Unless asked, the machines as they started.
-            [[ $PIN$BUSY_POLL == 00 ]] || tune "$pin" "$us"
             for run in $RUNS; do
                 for driver in $DRIVERS; do
                     for ms in $LEASES; do
@@ -505,6 +505,16 @@ for round in $(seq "$ROUNDS"); do
                                 [[ $PIN == *' '* && $pin == 1 ]] && name+=-pin
                                 [[ $BUSY_POLL == *' '* ]] && name+=-bp$us
                                 [[ $ROUNDS -gt 1 ]] && name+=-r$round
+                                poll=$us
+                                if [[ $us == auto ]]; then
+                                    # In-process, the nodes are tokio's.
+                                    [[ $driver == spin && $run != local ]] && poll=50 || poll=0
+                                fi
+                                # With both 0, the machines as they started.
+                                if [[ $PIN$BUSY_POLL != 00 && $TUNED != "$pin $poll" ]]; then
+                                    tune "$pin" "$poll"
+                                    TUNED="$pin $poll"
+                                fi
                                 one "$run" "$name"
                                 NAMES+=("$name")
                             done
@@ -527,7 +537,7 @@ done
     [[ $LEASES != 0 ]] && echo && echo "LEASES=$LEASES (ms: serve --read-lease; 0 none)."
     [[ $SNAPSHOTS != 0 ]] && echo && echo "SNAPSHOTS=$SNAPSHOTS (entries: BENCH_SNAPSHOT_EVERY; 0 the default)."
     echo && echo "The nodes' builds, by sha256:" && echo && sed 's/^/    /' "$OUT/builds.txt"
-    [[ $PIN$BUSY_POLL != 00 ]] && echo && echo "PIN=$PIN, BUSY_POLL=$BUSY_POLL, ROUNDS=$ROUNDS: see tuning.txt."
+    [[ $PIN$BUSY_POLL != 00 ]] && echo && echo "PIN=$PIN, BUSY_POLL=$BUSY_POLL (auto: 50 µs for spin, 0 for tokio), ROUNDS=$ROUNDS: see tuning.txt."
     if [[ $PROFILE == 1 ]]; then
         echo
         echo "Profiled (PROFILE=1), with frame pointers: a fifth to a third slower, not figures for the guide."

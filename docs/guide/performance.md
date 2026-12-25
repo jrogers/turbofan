@@ -46,8 +46,9 @@ commit. The busier the cluster, the bigger the batches.
   and the node on the others (`taskset -c 1-7` on 8 vCPUs), it costs none. On one cluster of
   `c9gd` (fe7346b, two rounds each): 75 µs to 67 µs p50 a message on its own, p99 89 µs to 79 µs;
   2.79 to 2.92 million messages a second, synced 2.75 to 2.85 million; queries 4.66 million to
-  4.73 million. Pinning alone gives the throughput but not the latency. `scripts/aws-bench.sh` does
-  both by default (`PIN=0 BUSY_POLL=0` leaves them).
+  4.73 million. Pinning alone gives the throughput but not the latency. `scripts/aws-bench.sh`
+  pins by default, and busy polls for spinning nodes only, as below (`PIN=0 BUSY_POLL=0` leaves
+  both).
 
   **But leave busy polling off for a node that syncs its log, as by default, and doesn't spin**
   (below): between one message at a time and full load, it holds some up for milliseconds. On one
@@ -199,7 +200,8 @@ Three nodes on machines of their own, and the benchmark driving them from a four
 placement group in us-east-1, Ubuntu 24.04, Rust 1.100.1, at commit `a03b0c1` (after 0.14.3), December
 2026: fat LTO, nodes and clients on jemalloc (see the allocator, above), `c9gd` built for its CPU
 (see Graviton, above), the NICs' interrupt moderation off, their interrupts on CPU 0 and the rest
-pinned, busy polling (see above), with `scripts/aws-bench.sh`, whose defaults those are. Each
+pinned, busy polling (see above; not advised since for nodes like these, that don't spin), with
+`scripts/aws-bench.sh` (`BUSY_POLL=50`, then its default). Each
 figure is the median of three runs of 10 s, each on instances of its own. The nodes' logs on the
 instance storage, except the EBS row, on the root volume (gp3).
 
