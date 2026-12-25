@@ -235,7 +235,7 @@ read -r -a PRIVATE <<<"$(aws ec2 describe-instances --instance-ids $IDS \
 CLIENT=${PUBLIC[3]}
 
 SSH=(ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$OUT/known_hosts"
-    -o ConnectTimeout=5 -o ServerAliveInterval=15 -o BatchMode=yes)
+    -o ConnectTimeout=5 -o ConnectionAttempts=6 -o ServerAliveInterval=15 -o BatchMode=yes)
 on() { local host=$1; shift; "${SSH[@]}" "ubuntu@$host" "$@"; }
 # Up once cloud-init is done and a second connection works too: until then sshd may restart, and a
 # first connection's success doesn't last (it had, cloud-init said done, and the next timed out).
