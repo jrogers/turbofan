@@ -4,12 +4,18 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
-## Unreleased
+## 0.15.1 (2026-12-25)
 
 ### Changed
 
 - A snapshot no longer holds the node up while the log it covers is freed, up to 64 MiB of small
-  records (`log_window_bytes`) one by one: they're kept, and freed, in blocks of 256 KiB.
+  records (`log_window_bytes`) one by one: they're kept, and freed, in blocks of 256 KiB. On AWS
+  `c9gd`, at a steady 500,000 messages a second without fsync, p99.9 went from 1.2 ms to 0.19 with
+  `--spin`; at full load, from 2.0 to 2.4 ms to 1.1 to 1.3, synced or not. The most messages a
+  second are 1% more without fsync, and 2 to 3% fewer with it.
+- The guide no longer advises busy polling (`net.core.busy_poll`) for a node that syncs its log and
+  doesn't spin: at a steady rate it put p99.9 at 3.4 ms, not 0.27. If you set it, turn it off there,
+  or run with `--spin`.
 
 ## 0.15.0 (2026-12-24)
 
