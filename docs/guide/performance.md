@@ -248,7 +248,7 @@ Throughput, messages and queries a second, varies by a few per cent from one run
 message on its own doesn't: it's a round trip over the network, client to leader and leader to
 follower, and that depends on where the placement group lands. On `c9gd` its p50 was 74 to 85 µs
 in the three runs, three zones (at `07ea8ba`, in three placements, 83 µs, 130 µs and 261 µs); on
-`c8id`, 240 µs at the median, with a long tail (p99 740 µs). The Mac's 53 µs (below)
+`c8id`, 240 µs at the median, with a long tail (p99 740 µs). The Mac's 54 µs (below)
 is over loopback.
 
 A sync on the instances' NVMe drives takes about a tenth of a millisecond, where the Mac's
@@ -260,15 +260,15 @@ to a tenth, group commit still filling each sync. TLS costs a few per cent: its 
 post-quantum (see [Running a cluster][running]), is once a connection, and the connections last.
 
 The same benchmark in one process on the clients' machine, the three nodes and the clients sharing
-its 8 vCPUs, as on the Mac (12 cores, below):
+its 8 vCPUs, as on the Mac (12 cores, and at 0.15.3, below):
 
 | run, one machine | `c6id` | `c8id` | `c9gd` | Mac mini, M4 Pro |
 |---|---:|---:|---:|---:|
-| throughput, in memory | 199,884 | 299,622 | 352,665 | 483,532 |
-| latency, 1 × 1 (p50) | 53 µs | 49 µs | 30 µs | 53 µs |
-| throughput, 8 × 256 | 768,697 | 1,178,951 | 1,491,758 | 1,065,144 |
-| query throughput | 1,915,057 | 2,440,297 | 3,510,160 | 3,054,326 |
-| latency, fsync (p50) | 197 µs | 204 µs | 84 µs | 8.03 ms |
+| throughput, in memory | 199,884 | 299,622 | 352,665 | 545,792 |
+| latency, 1 × 1 (p50) | 53 µs | 49 µs | 30 µs | 54 µs |
+| throughput, 8 × 256 | 768,697 | 1,178,951 | 1,491,758 | 1,080,746 |
+| query throughput | 1,915,057 | 2,440,297 | 3,510,160 | 3,034,314 |
+| latency, fsync (p50) | 197 µs | 204 µs | 84 µs | 7.99 ms |
 
 The core alone, `in memory`, on one thread, follows each CPU's speed on one core: the newest Xeon
 does five sixths of Graviton5's, Ice Lake over half. Over TCP Graviton5 passes the Mac,
@@ -285,26 +285,26 @@ twice the queries'.
 
 ### On a Mac
 
-On an Apple M4 Pro Mac mini: 12 cores, 24 GB, its internal SSD, macOS 27.3.1, Rust 1.100.1, at
-commit `a03b0c1` (after 0.14.3), December 2026. Each figure is the median of three runs of 10 s,
+On an Apple M4 Pro Mac mini: 12 cores, 24 GB, its internal SSD, macOS 27.3.1, Rust 1.101.0, at
+commit `baf0991` (0.15.3), December 2026. Each figure is the median of three runs of 10 s,
 `--features tls`.
 
 | run | clients × in flight | msgs/s | p50 | p99 | p99.9 |
 |---|---|---:|---:|---:|---:|
-| latency, in memory | 1 × 1 | 436,172 | 2 µs | 2 µs | 2 µs |
-| throughput, in memory | 8 × 256 | 483,532 | 3.85 ms | 10.22 ms | 10.29 ms |
-| latency | 1 × 1 | 18,131 | 53 µs | 81 µs | 141 µs |
-| throughput | 8 × 256 | 1,065,144 | 1.19 ms | 5.81 ms | 8.55 ms |
-| query latency | 1 × 1 | 22,436 | 44 µs | 62 µs | 113 µs |
-| query throughput | 8 × 256 | 3,054,326 | 656 µs | 1.04 ms | 1.24 ms |
-| latency, fsync | 1 × 1 | 134 | 8.03 ms | 10.16 ms | 14.20 ms |
-| throughput, fsync | 8 × 256 | 133,079 | 15.01 ms | 23.95 ms | 36.65 ms |
-| latency, TLS | 1 × 1 | 16,696 | 58 µs | 87 µs | 151 µs |
-| throughput, TLS | 8 × 256 | 1,064,317 | 1.22 ms | 6.00 ms | 8.53 ms |
-| query latency, TLS | 1 × 1 | 22,888 | 43 µs | 64 µs | 121 µs |
-| query throughput, TLS | 8 × 256 | 2,925,336 | 686 µs | 1.07 ms | 1.25 ms |
-| latency, TLS, fsync | 1 × 1 | 141 | 7.40 ms | 9.92 ms | 13.87 ms |
-| throughput, TLS, fsync | 8 × 256 | 130,809 | 15.28 ms | 24.83 ms | 30.89 ms |
+| latency, in memory | 1 × 1 | 465,388 | 2 µs | 2 µs | 5 µs |
+| throughput, in memory | 8 × 256 | 545,792 | 3.59 ms | 6.60 ms | 6.70 ms |
+| latency | 1 × 1 | 17,825 | 54 µs | 89 µs | 150 µs |
+| throughput | 8 × 256 | 1,080,746 | 1.26 ms | 5.10 ms | 8.33 ms |
+| query latency | 1 × 1 | 22,304 | 44 µs | 66 µs | 121 µs |
+| query throughput | 8 × 256 | 3,034,314 | 660 µs | 1.05 ms | 1.24 ms |
+| latency, fsync | 1 × 1 | 130 | 7.99 ms | 9.43 ms | 14.01 ms |
+| throughput, fsync | 8 × 256 | 131,452 | 15.06 ms | 23.58 ms | 31.03 ms |
+| latency, TLS | 1 × 1 | 16,565 | 59 µs | 93 µs | 157 µs |
+| throughput, TLS | 8 × 256 | 1,089,431 | 1.26 ms | 5.35 ms | 8.30 ms |
+| query latency, TLS | 1 × 1 | 22,625 | 43 µs | 68 µs | 128 µs |
+| query throughput, TLS | 8 × 256 | 2,942,846 | 682 µs | 1.06 ms | 1.24 ms |
+| latency, TLS, fsync | 1 × 1 | 128 | 7.99 ms | 10.81 ms | 14.53 ms |
+| throughput, TLS, fsync | 8 × 256 | 129,852 | 15.44 ms | 24.03 ms | 30.63 ms |
 
 Without fsync, a message is committed in tens of microseconds, and no one task is busy: the
 throughput run is bound by its own window, 2,048 messages in flight over a round trip of about a
@@ -329,15 +329,16 @@ before), p50 up from 1.0 ms to 1.2 ms, p99 down from 8.3 ms to 5.9 ms. Nodes on 
 wait only for their own.
 
 A query skips the write, so one on its own takes four fifths of a message's time, and with many in
-flight they go more than twice as fast as messages: 3.1 million a second.
+flight they go more than twice as fast as messages: 3.0 million a second.
 
-The core alone, the `in memory` runs: 436,172 messages a second one at a time, a commit through
-all three nodes in 2 µs at p50, and 483,532 a second at 8 × 256, on its one thread (openraft's
+The core alone, the `in memory` runs: 465,388 messages a second one at a time, a commit through
+all three nodes in 2 µs at p50, and 545,792 a second at 8 × 256, on its one thread (openraft's
 benchmark, on a Mac: 33,000 one at a time, 3.5 million with 4,096 clients on several). So without
-fsync, nearly all of a message's 53 µs on its own over TCP is the driver's and the loopback's,
-not the core's. The throughput run in memory settles in one of a few states, which its p99 shows:
-about 480,000 a second at p99 10.3 ms, as here, 520,000 at 8.5 ms, or 550,000 at 7.5 ms, the same
-binary in any of them from one run to the next; the compiler moves it less (Rust 1.100.1 a few per
+fsync, nearly all of a message's 54 µs on its own over TCP is the driver's and the loopback's,
+not the core's. Here the throughput run in memory did 543,000 to 563,000 a
+second, at p99 6.5 to 6.6 ms. At `a03b0c1` it settled in one of a few states, which its p99 showed:
+about 480,000 a second at p99 10.3 ms, 520,000 at 8.5 ms, or 550,000 at 7.5 ms, the same
+binary in any of them from one run to the next; the compiler moved it less (Rust 1.100.1 a few per
 cent faster than 1.98.1, their runs alternated).
 
 [52]: https://github.com/jrogers/turbofan/issues/52
