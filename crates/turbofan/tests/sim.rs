@@ -86,7 +86,7 @@ use std::time::Duration;
 use turbofan::client::{self, Client};
 use turbofan::codec::{self, Record};
 use turbofan::driver::Slewed;
-use turbofan::log::{DirChange, Log, MAX_SEGMENT_BYTES};
+use turbofan::log::{DirChange, FILL, Log, MAX_SEGMENT_BYTES};
 use turbofan::meta::{Meta, MetaFile};
 use turbofan::node::{self, ConnId, Node, SaveSnapshot};
 use turbofan::pipeline::{Batch, Pipeline};
@@ -648,6 +648,8 @@ struct Disk {
     /// The log doubts itself for a rotten last record it dropped, not only a torn write: it's
     /// damaged until it's trusted again.
     rot_doubt: bool,
+    /// Power was lost partway through changing the log since it was opened: it may doubt itself.
+    torn: bool,
     /// The index of `log[0]`: the log's first segment's.
     first: u64,
     /// The records from `first`.
@@ -664,6 +666,7 @@ impl Disk {
         let (meta, snapshot, rotten, rotten_record) = (Meta::default(), None, None, None);
         Self {
             rot_doubt: false,
+            torn: false,
             dir,
             files: None,
             segment_bytes,
@@ -691,6 +694,7 @@ impl Disk {
         let (_, meta) = MetaFile::open_simulated(&dir.path().join("meta")).unwrap();
         Self {
             rot_doubt: false,
+            torn: false,
             dir,
             files: None,
             segment_bytes,
@@ -712,10 +716,14 @@ impl Disk {
     fn open(&mut self, window: usize) -> io::Result<(Entries, bool)> {
         self.files = None;
         let (mut entries, mut recovered) = (Entries::default(), Vec::new());
+        let doubted = self.dir.path().join("log/doubt").exists();
         let log = Log::open_simulated(&self.dir.path().join("log"), self.segment_bytes, |record| {
             entries.recover(record, window);
             record.encode_into(&mut recovered);
         })?;
+        // The filler ahead of the records, which a crash leaves, isn't damage.
+        let damaged = std::mem::take(&mut self.torn) || self.rotten_record.is_some();
+        assert!(doubted || damaged || !log.in_doubt(), "a log neither torn nor rotten doubts itself");
         // Damage looks like a torn write: the log is cut there, with nothing said, and doubted.
         let mut cut = false;
         if let Some(rotten) = self.rotten_record.take() {
@@ -840,9 +848,13 @@ impl Disk {
         } else {
             torn.truncate(cut);
         }
-        let (_, path) = self.segments().pop().unwrap();
-        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
-        std::io::Write::write_all(&mut file, &torn).unwrap();
+        let (first, path) = self.segments().pop().unwrap();
+        // Where the segment's records end, over the filler after them, if any.
+        let end: usize = self.log[usize::try_from(first - self.first).unwrap()..].iter().map(Vec::len).sum();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.resize(bytes.len().max(end + torn.len()), FILL);
+        bytes[end..end + torn.len()].copy_from_slice(&torn);
+        std::fs::write(&path, bytes).unwrap();
         later
     }
 
@@ -857,6 +869,7 @@ impl Disk {
     /// The power is lost: the log and meta are closed, keeping the changes to the log's
     /// directory it hadn't synced.
     fn lose_power(&mut self) {
+        self.torn = true;
         if let Some((log, _)) = self.files.take() {
             self.unsynced.extend_from_slice(log.unsynced());
         }
@@ -919,7 +932,7 @@ impl Disk {
                 self.log.push(bytes[at..at + len].to_vec());
                 at += len;
             }
-            if at < bytes.len() {
+            if bytes[at..].iter().any(|&byte| byte != FILL) {
                 break;
             }
         }

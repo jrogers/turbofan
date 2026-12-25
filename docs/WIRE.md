@@ -87,6 +87,11 @@ A node upgraded in place restarts on the data directory the old version wrote. I
 the segments' naming, don't change, as the snapshot's doesn't. Nor does the meta file's (`meta`:
 the term and vote, in two checksummed slots).
 
+A synced log's last segment may end in filler, bytes of `0xa5` (`log::FILL`), if its node crashed: a
+node that stops cuts it off. A version up to 0.15.2 takes it for damage: started on such a log, it drops
+the filler, loses no record, and doubts the log until a leader has caught it up. So going back to
+one, stop each node rather than kill it, one at a time.
+
 ## Checking a change
 
 - Mark new fields, groups and data with `sinceVersion`, and bump `version` in `cluster.xml`.

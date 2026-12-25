@@ -80,7 +80,7 @@ doubts, an election needs a vote more than a majority for each voter in doubt, s
 still include one that holds whatever was committed. The `turbofan_in_doubt` metric is 1 while a
 node doubts.
 
-Usually that passes unnoticed. But after a power cut every node may doubt, and then an election
+Usually that passes unnoticed. But after a power cut every node may doubt, if it was writing its log, and then an election
 needs every member; a cluster of one or two voters with one in doubt has no leader at all (what
 the node dropped may have added the voter that holds what was committed since); and in a three-node cluster with one disk dead and another node in doubt,
 there's no leader, so the dead one can't be removed. If you know a node in doubt only lost power,

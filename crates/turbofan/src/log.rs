@@ -14,6 +14,13 @@
 //! written before anything is truncated. However much was dropped, the doubt keeps elections
 //! safe, and the node catches up from the others rather than refusing to start.
 //!
+//! A synced log is written over filler, [`FILL`], put ahead of it a stretch at a time: a sync of
+//! bytes a file already has waits for them alone, where one of a file that grew waits for the
+//! filesystem's journal too (on ext4, on NVMe, 17 µs and 49). What's left of it is cut off as a
+//! segment is closed, and as the log is; after a crash, filler to a segment's end is where its
+//! records end, not damage. It isn't zeros, which are what a disk that lost a write may read as:
+//! those are damage still.
+//!
 //! [`Log::read`] reads records back, for a follower that's behind what the node keeps in memory,
 //! and checks them: damage is an error there too, never served.
 
@@ -33,6 +40,20 @@ pub const MAX_SEGMENT_BYTES: u64 = 64 << 20;
 /// of its own that nothing waits for. Else the OS lets unwritten data pile up, then makes every
 /// write wait while it writes it out: for seconds on a slow disk, on every node that shares it.
 const FLUSH_BEHIND_BYTES: u64 = 4 << 20;
+
+/// The byte a segment is filled with past its records: as a record's length, over
+/// [`MAX_RECORD_BYTES`], so never the start of one.
+pub const FILL: u8 = 0xa5;
+// Its top byte alone makes it 16 MiB or more.
+const _: () = assert!(FILL > 0 && MAX_RECORD_BYTES < 1 << 24);
+
+/// How much filler is put ahead of the records at a time. The write that does it waits for the
+/// journal and for this much more, about 0.1 ms on NVMe: one in 2,000 of a message each.
+const FILL_BYTES: usize = 256 << 10;
+
+/// A write of more than this share of [`FILL_BYTES`] puts none ahead: under load, records are
+/// written in batches that make little of the journal's wait, and would each be written twice.
+const FILL_SHARE: usize = 16;
 
 /// Whether the log is synced to disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -65,7 +86,12 @@ pub struct Log {
     /// First index of each segment, oldest first; the last is being appended to.
     segments: Vec<u64>,
     file: File,
+    /// Where the segment's records end, and the next is written.
     file_len: u64,
+    /// Where the segment's file ends: past `file_len`, it's [`FILL`].
+    filled_to: u64,
+    /// How much filler is put ahead at a time: [`FILL_BYTES`], or none if the log isn't synced.
+    fill_bytes: usize,
     /// A segment is closed once it holds this much: [`MAX_SEGMENT_BYTES`] unless simulated.
     segment_bytes: u64,
     /// Syncs are made: with [`Fsync::EachBatch`], never simulated.
@@ -119,6 +145,8 @@ impl Log {
     pub fn open_simulated(dir: &Path, segment_bytes: u64, each: impl FnMut(Record<'_>)) -> io::Result<Self> {
         let mut log = Self::open_with(dir, segment_bytes, false, each)?;
         log.changes = Some(Vec::new());
+        // As a synced log is, but several times a segment, however small.
+        log.fill_bytes = FILL_BYTES.min(usize::try_from(segment_bytes / 4).unwrap_or(usize::MAX));
         Ok(log)
     }
 
@@ -161,7 +189,7 @@ impl Log {
                 each(record.expect("scanned"));
             }
             file_len = crate::widen(valid);
-            if valid < bytes.len() {
+            if bytes[valid..].iter().any(|&byte| byte != FILL) {
                 (damaged, kept) = (true, i + 1);
                 break;
             }
@@ -171,7 +199,7 @@ impl Log {
             cut_segments(dir, &mut segments, kept, sync)?;
         }
         let file = OpenOptions::new().write(true).open(segment_path(dir, segments[kept - 1]))?;
-        // Drops what follows the damage; a no-op otherwise.
+        // Drops the damage and what follows it, or the filler a crash left.
         file.set_len(file_len)?;
         if sync {
             file.sync_all()?;
@@ -181,6 +209,8 @@ impl Log {
             segments,
             file,
             file_len,
+            filled_to: file_len,
+            fill_bytes: if sync { FILL_BYTES } else { 0 },
             segment_bytes,
             sync,
             flush: DriveFlush::for_dir(dir)?,
@@ -295,6 +325,12 @@ impl Log {
         self.file.write_all(bytes)?;
         self.file_len += crate::widen(bytes.len());
         self.next_index += count;
+        if self.file_len > self.filled_to {
+            self.filled_to = self.file_len;
+            if bytes.len() <= self.fill_bytes / FILL_SHARE {
+                self.fill()?;
+            }
+        }
         self.unflushed += crate::widen(bytes.len());
         if self.unflushed >= FLUSH_BEHIND_BYTES
             && let Some(flush) = &self.flush_behind
@@ -304,6 +340,25 @@ impl Log {
             if let Ok(file) = self.file.try_clone() {
                 let _ = flush.try_send(file);
             }
+        }
+        Ok(())
+    }
+
+    /// Puts filler ahead of the records, which then end the file. The next sync has it too.
+    fn fill(&mut self) -> io::Result<()> {
+        static FILLER: [u8; FILL_BYTES] = [FILL; FILL_BYTES];
+        assert_eq!(self.filled_to, self.file_len, "no filler left");
+        self.file.write_all(&FILLER[..self.fill_bytes])?;
+        self.file.seek(SeekFrom::Start(self.file_len))?;
+        self.filled_to += crate::widen(self.fill_bytes);
+        Ok(())
+    }
+
+    /// Cuts off the filler after the records.
+    fn trim(&mut self) -> io::Result<()> {
+        if self.filled_to > self.file_len {
+            self.file.set_len(self.file_len)?;
+            self.filled_to = self.file_len;
         }
         Ok(())
     }
@@ -464,6 +519,7 @@ impl Log {
         self.data_dirty = true;
         self.file.seek(SeekFrom::End(0))?;
         self.file_len = crate::widen(keep);
+        self.filled_to = self.file_len;
         self.next_index = index;
         self.sync()
     }
@@ -509,7 +565,11 @@ impl Log {
             let (segment, linked) = (segment_path(&self.dir, first), segment_path(into, first));
             match next {
                 Some(_) => fs::hard_link(segment, linked)?,
-                None => drop(fs::copy(segment, linked)?),
+                None => {
+                    fs::copy(segment, &linked)?;
+                    // Without the filler.
+                    OpenOptions::new().write(true).open(linked)?.set_len(self.file_len)?;
+                }
             }
         }
         Ok(())
@@ -533,22 +593,33 @@ impl Log {
             OpenOptions::new().create(true).truncate(true).write(true).open(segment_path(&self.dir, next_index))?;
         self.created(segment_path(&self.dir, next_index));
         self.segments = vec![next_index];
-        self.file_len = 0;
+        (self.file_len, self.filled_to) = (0, 0);
         self.next_index = next_index;
         (self.data_dirty, self.dir_dirty) = (true, true);
         self.sync()
     }
 
     fn roll(&mut self, first: u64) -> io::Result<()> {
+        self.trim()?;
         if self.sync {
             self.flush.sync_data(&self.file)?;
         }
         self.file = OpenOptions::new().create_new(true).write(true).open(segment_path(&self.dir, first))?;
         self.created(segment_path(&self.dir, first));
         self.segments.push(first);
-        self.file_len = 0;
+        (self.file_len, self.filled_to) = (0, 0);
         self.dir_dirty = true;
         Ok(())
+    }
+}
+
+impl Drop for Log {
+    /// Cuts off the filler, for a version from before there was any, which takes it for damage.
+    /// Failing that, or crashing first, this one doesn't. Simulated, a log is dropped as it crashes.
+    fn drop(&mut self) {
+        if self.changes.is_none() {
+            let _ = self.trim();
+        }
     }
 }
 
@@ -728,6 +799,8 @@ mod tests {
         let (mut log, _) = open(dir.path());
         log.sync().unwrap();
         let (_reader, writer) = io::pipe().unwrap();
+        // A pipe can't be filled ahead of, either.
+        log.fill_bytes = 0;
         log.file = File::from(std::os::fd::OwnedFd::from(writer));
         log.sync().unwrap();
         log.append(&test_records(1, 1)).unwrap();
@@ -759,9 +832,9 @@ mod tests {
     fn three_segments(dir: &Path) {
         let (mut log, _) = open(dir);
         log.append(&test_records(1, 2)).unwrap();
-        log.file_len = MAX_SEGMENT_BYTES;
+        log.roll(3).unwrap();
         log.append(&test_records(3, 2)).unwrap();
-        log.file_len = MAX_SEGMENT_BYTES;
+        log.roll(5).unwrap();
         log.append(&test_records(5, 2)).unwrap();
         log.sync().unwrap();
         assert_eq!(log.segments, [1, 3, 5]);
@@ -962,9 +1035,9 @@ mod tests {
         let (mut log, _) = open(dir.path());
         log.append(&test_records(1, 2)).unwrap();
         // Force segments at 3 and 5.
-        log.file_len = MAX_SEGMENT_BYTES;
+        log.roll(3).unwrap();
         log.append(&test_records(3, 2)).unwrap();
-        log.file_len = MAX_SEGMENT_BYTES;
+        log.roll(5).unwrap();
         log.append(&test_records(5, 2)).unwrap();
         assert_eq!(log.segments, [1, 3, 5]);
 
@@ -992,7 +1065,7 @@ mod tests {
         let (mut log, _) = open(dir.path());
         log.append(&test_records(1, 2)).unwrap();
         for first in [3, 5] {
-            log.file_len = MAX_SEGMENT_BYTES;
+            log.roll(first).unwrap();
             log.append(&test_records(first, 2)).unwrap();
         }
         assert_eq!(log.segments, [1, 3, 5]);
@@ -1038,5 +1111,149 @@ mod tests {
         let mut found = Vec::new();
         Log::open(dir.path(), Fsync::EachBatch, |r| found.push((r.index, r.term))).unwrap();
         assert_eq!(found, [(1, 1), (2, 1), (3, 1), (4, 2)]);
+    }
+
+    /// A copy of the log in `dir`, as a crash now would leave it: the filler still there.
+    fn crashed(dir: &Path) -> tempfile::TempDir {
+        let copy = tempfile::tempdir().unwrap();
+        for first in list_segments(dir).unwrap() {
+            fs::copy(segment_path(dir, first), segment_path(copy.path(), first)).unwrap();
+        }
+        copy
+    }
+
+    /// Records are written over the filler ahead of them, the file growing only once it's used up;
+    /// a crash then leaves filler, which isn't damage, and a log closed leaves none.
+    #[test]
+    fn records_are_written_over_filler_which_is_not_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let len = |dir: &Path| fs::metadata(segment_path(dir, 1)).unwrap().len();
+        let (mut log, _) = open(dir.path());
+        log.append(&test_records(1, 1)).unwrap();
+        let filled = len(dir.path());
+        assert_eq!(filled, log.file_len + crate::widen(FILL_BYTES));
+        log.append(&test_records(2, 2)).unwrap();
+        log.sync().unwrap();
+        assert_eq!(len(dir.path()), filled, "written over");
+        assert_eq!(indices(&log.read(1, usize::MAX).unwrap()), [1, 2, 3]);
+
+        let crash = crashed(dir.path());
+        let (mut reopened, found) = open(crash.path());
+        assert_eq!((found, reopened.in_doubt()), (vec![1, 2, 3], false));
+        reopened.append(&test_records(4, 1)).unwrap();
+        drop(reopened);
+        assert_eq!(open(crash.path()).1, [1, 2, 3, 4]);
+        // Whatever the log is opened as.
+        let unsynced = Log::open(crashed(dir.path()).path(), Fsync::Never, |_| {}).unwrap();
+        assert!(!unsynced.in_doubt());
+
+        let records = log.file_len;
+        drop(log);
+        assert_eq!(len(dir.path()), records, "closed: the filler cut off");
+    }
+
+    /// The filler used up, more is put ahead: the log over many times as much reads back whole.
+    #[test]
+    fn a_log_filled_ahead_many_times_reads_back_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = Log::open_simulated(dir.path(), 4 << 10, |_| {}).unwrap();
+        // Several to a segment.
+        log.fill_bytes = 1 << 10;
+        let mut fills = 0;
+        for index in 1..=2_000 {
+            let before = log.filled_to;
+            log.append(&test_records(index, 1)).unwrap();
+            fills += usize::from(log.filled_to != before);
+            assert!(log.filled_to >= log.file_len);
+        }
+        assert!(fills > 2 * log.segments.len(), "{fills}");
+        // Closed segments have no filler, for what reads them, or links them, to find.
+        for &first in &log.segments[..log.segments.len() - 1] {
+            assert!(codec::records(&fs::read(segment_path(dir.path(), first)).unwrap()).all(|r| r.is_ok()));
+        }
+        drop(log);
+        let (log, found) = open(dir.path());
+        assert_eq!((found, log.in_doubt()), ((1..=2_000).collect(), false));
+    }
+
+    /// Batches past a share of the filler aren't written twice: none is put ahead of them. Nor is
+    /// any in a log that isn't synced.
+    #[test]
+    fn big_writes_and_unsynced_logs_are_not_filled_ahead() {
+        let mut big = Vec::new();
+        let mut count = 0;
+        while big.len() <= FILL_BYTES / FILL_SHARE {
+            count += 1;
+            Record { term: 1, index: count, payload: &[7; 1000] }.encode_into(&mut big);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = open(dir.path());
+        log.append(&big).unwrap();
+        assert_eq!(log.filled_to, log.file_len);
+        log.append(&test_records(count + 1, 1)).unwrap();
+        assert_eq!(log.filled_to, log.file_len + crate::widen(FILL_BYTES), "a small one is");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = Log::open(dir.path(), Fsync::Never, |_| {}).unwrap();
+        log.append(&test_records(1, 1)).unwrap();
+        assert_eq!(fs::metadata(segment_path(dir.path(), 1)).unwrap().len(), log.file_len);
+    }
+
+    /// Power lost writing over the filler: any part of a record there is damage, as is anything
+    /// after the records but filler, zeros above all, which a lost write may read as.
+    #[test]
+    fn anything_but_filler_after_the_records_is_damage() {
+        let (whole, torn) = (test_records(1, 2), test_records(3, 1));
+        let opened = |tail: &[u8]| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(segment_path(dir.path(), 1), [&whole, tail].concat()).unwrap();
+            let (log, found) = open(dir.path());
+            assert_eq!(fs::metadata(segment_path(dir.path(), 1)).unwrap().len(), crate::widen(whole.len()));
+            (found, log.in_doubt())
+        };
+        for cut in 1..torn.len() {
+            let tail = [&torn[..cut], &[FILL; 100]].concat();
+            assert_eq!(opened(&tail), (vec![1, 2], true), "cut at {cut}");
+        }
+        for (tail, doubt) in [([FILL; 100], false), ([0; 100], true)] {
+            assert_eq!(opened(&tail), (vec![1, 2], doubt));
+        }
+        for at in [0, 50, 99] {
+            let mut tail = [FILL; 100];
+            tail[at] = 0;
+            assert_eq!(opened(&tail), (vec![1, 2], true), "at {at}");
+        }
+        for short in 1..4 {
+            assert_eq!(opened(&vec![FILL; short]), (vec![1, 2], false), "less than a length");
+        }
+    }
+
+    /// A log cut back, or started again, has no filler of what it was: a crash finds its records.
+    #[test]
+    fn a_log_truncated_or_reset_is_filled_afresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = open(dir.path());
+        log.append(&test_records(1, 5)).unwrap();
+        log.truncate_from(3).unwrap();
+        assert_eq!(fs::metadata(segment_path(dir.path(), 1)).unwrap().len(), log.file_len);
+        log.append(&test_records(3, 1)).unwrap();
+        assert!(log.filled_to > log.file_len);
+        let (after, found) = open(crashed(dir.path()).path());
+        assert_eq!((found, after.in_doubt()), (vec![1, 2, 3], false));
+        log.reset(10).unwrap();
+        log.append(&test_records(10, 1)).unwrap();
+        assert!(log.filled_to > log.file_len);
+        let (after, found) = open(crashed(dir.path()).path());
+        assert_eq!((found, after.in_doubt()), (vec![10], false));
+    }
+
+    /// A capture's copy of the segment being appended to has its records alone.
+    #[test]
+    fn a_capture_has_no_filler() {
+        let (dir, into) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut log, _) = open(dir.path());
+        log.append(&test_records(1, 3)).unwrap();
+        log.capture(into.path(), 1, 3).unwrap();
+        assert_eq!(fs::read(segment_path(into.path(), 1)).unwrap(), test_records(1, 3));
     }
 }
