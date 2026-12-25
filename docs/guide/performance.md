@@ -48,6 +48,21 @@ commit. The busier the cluster, the bigger the batches.
   2.79 to 2.92 million messages a second, synced 2.75 to 2.85 million; queries 4.66 million to
   4.73 million. Pinning alone gives the throughput but not the latency. `scripts/aws-bench.sh` does
   both by default (`PIN=0 BUSY_POLL=0` leaves them).
+
+  **But leave busy polling off for a node that syncs its log, as by default, and doesn't spin**
+  (below): between one message at a time and full load, it holds some up for milliseconds. On one
+  cluster of `c9gd` (13e1e5d, two rounds each, pinned), synced, at a steady rate:
+
+  | messages a second | busy polling | p50 | p99 | p99.9 |
+  |---|---|---:|---:|---:|
+  | 100,000 | 50 µs | 196–197 µs | 1.20–1.46 ms | 3.36–3.42 ms |
+  | 100,000 | off | 207–208 µs | 250–252 µs | 267 µs |
+  | 500,000 | 50 µs | 227 µs | 1.73–1.88 ms | 3.57–3.75 ms |
+  | 500,000 | off | 237–238 µs | 290–291 µs | 340–342 µs |
+
+  Off, a message on its own took 4 µs more (147 µs to 151 µs p50), and full load was 1 to 2% less.
+  Not pinned, busy polling did the same to p99.9, though not to p99. A spinning node has no such
+  stalls with it on.
 - **Spinning, on Linux.** By default the node and its connections are tasks on tokio's threads,
   and a message crosses from one to another four times on the leader and twice on a follower,
   each a wake-up of a thread that was asleep. With `serve --spin` (`driver::Config::spin`) the node runs on three threads of

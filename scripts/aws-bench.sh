@@ -38,7 +38,9 @@
 #                (net.core.busy_poll, for epoll, as tokio waits; net.core.busy_read), on every
 #                machine; 0 none. Several, space-separated: each run with each. With PIN, on c9gd,
 #                8 µs off a request on its own and 3 to 5% more a second (the guide's chapter).
-#                PIN=0 BUSY_POLL=0 leaves the machines as they started.
+#                PIN=0 BUSY_POLL=0 leaves the machines as they started. It stalls synced tokio
+#                nodes at a steady rate (RATES): p99.9 3.4 ms at 100,000/s, 0.27 with 0. Still the
+#                default, so that runs compare with those before.
 #   DRIVERS      tokio: how the nodes run, each remote run with each, space-separated: tokio (its
 #                multi-threaded runtime) or spin (serve --spin: three threads that never sleep). A
 #                run's table is <run>-<driver>.md where DRIVERS has both; local is in-process, so it
