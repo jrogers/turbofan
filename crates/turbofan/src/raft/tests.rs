@@ -2086,7 +2086,9 @@ fn records_in_blocks_are_a_list_of_records() {
                 window_first = window_first.max(first);
             }
             2 => {
-                let (index, max) = (last.saturating_sub(below(4)), usize::try_from(below(2_000_000)).unwrap());
+                // Now and then exactly what's held, which is no more than the most: none goes.
+                let max = if below(4) == 0 { log.bytes } else { usize::try_from(below(2_000_000)).unwrap() };
+                let index = last.saturating_sub(below(4));
                 log.evict(index, max);
                 while window_first <= index && model.iter().map(Vec::len).sum::<usize>() > max {
                     model.pop_front();
@@ -2131,6 +2133,8 @@ fn a_block_is_filled_to_its_limit() {
         }
         assert_eq!(log.blocks.len(), blocks, "{over} bytes over");
         assert!(log.blocks.iter().all(|block| block.bytes.capacity() == BLOCK_BYTES));
+        log.trim_to(7);
+        assert_eq!(log.blocks.len(), 1, "the first is freed as its last record goes, if there's another");
         log.trim_to(8);
         assert_eq!((log.blocks.len(), log.bytes, log.last()), (1, 0, 8));
     }
