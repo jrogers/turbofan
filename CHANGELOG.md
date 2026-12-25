@@ -4,7 +4,7 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
-## Unreleased
+## 0.15.3 (2026-12-25)
 
 ### Changed
 
@@ -12,7 +12,7 @@ a patch version (0.1.1) doesn't.
   sync no longer waits for the filesystem to record that the file grew. On AWS `c9gd`, on ext4, with
   `--spin`, a synced message on its own takes 96 µs p50, not 129; at a steady 500,000 a second, 130 and
   not 220, and p99.9 at a steady 100,000 is 209 µs, not 241. On EBS (gp3), one on its own takes 0.93 ms,
-  not 2.7. The most messages a second are the same. Of messages on their own, one in some 560 puts more
+  not 2.7 (with 256 KiB at a time). The most messages a second are the same. Of messages on their own, one in some 560 puts more
   filler there: p99.9 is 178 µs, not 151, and p99 103, not 146.
 - A crashed node's log may end in that filler, which 0.15.2 and before take for damage: going back to
   one, stop each node rather than kill it, one at a time (see `docs/WIRE.md`).
