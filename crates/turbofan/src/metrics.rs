@@ -18,6 +18,7 @@
 //! | `turbofan_in_doubt` | gauge | 1 while the node doubts its log, which dropped a damaged tail |
 //! | `turbofan_follower_lag_entries` | gauge, by `peer` | as leader, how far behind its log each member is |
 //! | `turbofan_tls_reloads` | counter, by `result` | TLS files found changed and loaded again (`ok`), or not loading (`failed`): see [`crate::tls`] |
+//! | `turbofan_plain_connections` | counter, by `listener` | connections taken on plain TCP beside TLS, on the `peer` or `client` listener: see [`crate::tls::NodeTls::plain`] |
 //! | `turbofan_persist_latency_seconds` | histogram | as leader, from its entry proposed to durable on its own disk |
 //! | `turbofan_commit_latency_seconds` | histogram | as leader, from its entry proposed to committed |
 //! | `turbofan_apply_latency_seconds` | histogram | as leader, from its entry proposed to applied, and answered |

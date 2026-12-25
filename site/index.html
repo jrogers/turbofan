@@ -180,7 +180,7 @@
 <div class="wrap">
   <div class="status">
     <b>Pre-1.0, not used in production yet.</b>
-    <span>Turbofan is simulated, fuzzed and tested over a real network and disk, but its APIs will
+    <span>Turbofan is simulated, model-checked, fuzzed and tested over a real network and disk, but its APIs will
     change before 1.0. It is provided as is, without warranty of any kind.</span>
   </div>
 
@@ -225,8 +225,8 @@
       </div>
       <div class="card">
         <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div>
-        <h3>Deterministically simulated</h3>
-        <p>A whole cluster and its clients run in one thread from a seed, through crashes mid-write, partitions, and lost, reordered and duplicated messages, with its guarantees checked after every event.</p>
+        <h3>Simulated, model-checked, proved</h3>
+        <p>A whole cluster and its clients run in one thread from a seed, through crashes mid-write, partitions, and lost, reordered and duplicated messages, with its guarantees checked after every event. Raft's rules are model-checked in TLA+, and their core safety, with fixed members, proved in Lean: <a href="guide/architecture.html#how-its-tested">what's covered</a>.</p>
       </div>
       <div class="card">
         <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 4v16"/></svg></div>

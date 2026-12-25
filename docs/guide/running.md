@@ -71,6 +71,7 @@ refuses a client, operator or peer of another service, so two clusters can't be 
 | `log/doubt` | There while the node doubts its log (see [Members][membership]). |
 | `meta` | The current term and vote. |
 | `snapshots/` | The latest snapshot, or the latest `node.snapshots_kept`. |
+| `captures/` | What `capture` made, until you delete it (see [Operations][operations]). |
 
 A node that restarts loads its snapshot, replays the log after it and rejoins. Each snapshot
 drops the log before it, but for a tail of 100,000 entries (`log_tail_entries`) kept for followers
@@ -105,8 +106,8 @@ answered, may be lost. Without fsync, cover that one of two ways:
 
 `run` uses `NodeConfig::new`'s defaults. `run_with` changes them in code, for the settings that
 are the service's to choose; `serve`'s flags then apply over them, for what an operator chooses
-for a deployment (`--election-timeout <ms>`, `--heartbeat <ms>`, `--keep-snapshots <n>`,
-`--no-fsync`):
+for a deployment (`--election-timeout <ms>`, `--heartbeat <ms>`, `--read-lease <ms>`,
+`--keep-snapshots <n>`, `--no-fsync`, `--spin`):
 
 ```rust,no_run
 # use std::io::{self, Read};
@@ -144,6 +145,8 @@ For full control, call `driver::serve` with a `driver::Config` from a `main` of 
 | `node.snapshots_kept` | 1 | The newest snapshots each node keeps on disk (`--keep-snapshots`): see [Operations][operations]. |
 | `node.egress_ring_entries` | 8192 | Responses kept per session for a client that reattaches (up to `MAX_EGRESS_RING`). From protocol 1, the leader's at the latest `activate`, for every node: see [Upgrades][upgrades]. |
 | `log_fsync` | `Fsync::EachBatch` | `Fsync::Never` is `--no-fsync`: see Durability. |
+| `spin` | off | The node on three threads that never sleep, a core each: see [Performance][performance]. `--spin`. |
+| `on_fault` | ignores them | Called with what goes wrong that the node carries on through, and its elections: see [Operations][operations]. |
 | `admin_token`, `peer_token` | none | See below. |
 | `tls` | none | See below. |
 

@@ -117,8 +117,10 @@ Operating one asks for things Turbofan has:
 - **State bigger than memory**, or queried in ways a service's own structures can't answer:
   analytics, search, reports. Keep the state machine to what its decisions need, and project its
   output into a database for the rest, from a client that follows it.
-- **Reads at scale.** A read goes through the log like any message, so a cluster reads as fast as
-  it writes. Serve heavy reads from a projection, or from a gateway that keeps its own copy.
+- **Reads at scale.** A query skips the log, so a cluster answers more of them than it takes
+  messages, but only the leader answers, on the one task that applies messages too: more nodes
+  don't give more reads (see [Services in depth][services]). Serve heavier reads from a projection,
+  or from a gateway that keeps its own copy.
 - **Writes from several regions.** A commit waits for a quorum, so the voters belong close
   together. A standby in another region is a learner, which commits don't wait for.
 - **More than one core's worth of work.** One cluster applies one message at a time. Past that,
@@ -127,8 +129,8 @@ Operating one asks for things Turbofan has:
 - **Work that can't be deterministic**: calls to other systems, randomness, the machine's clock.
   Those go in gateways, outside the state machine.
 
-And Turbofan is pre-1.0, and not used in production yet. It's simulated, fuzzed and tested over a
-real network, and its API will change before 1.0.
+And Turbofan is pre-1.0, and not used in production yet. It's simulated, model-checked, fuzzed and
+tested over a real network, and its API will change before 1.0.
 
 [clients]: clients.md
 [membership]: membership.md

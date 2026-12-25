@@ -16,7 +16,7 @@ flowchart LR
 
     sbe -- "build.rs: cluster.xml" --> cluster
     cluster --> fuzz
-    cluster -. "git dependency" .-> service
+    cluster -. "dependency" .-> service
     sbe -. "its build.rs: its schema" .-> service
 ```
 
@@ -34,8 +34,8 @@ The cluster is built in layers, each tested on its own:
 | Layer | Where | What it does |
 |---|---|---|
 | Wire | `schema/cluster.xml`, `codec.rs` | Every message between nodes, clients and operators, and every log entry, as SBE; frames (a `u32` length, then a message) and log records (length, checksum, term, index, payload). |
-| Raft | `raft/`: `election`, `replication`, `membership`, `snapshots`, `entries` | Sans-IO Raft over opaque records: pre-vote elections, replication, commit, membership changes, leadership transfer, snapshots sent to followers. |
-| Node | `node/`: `sessions`, `apply`, `state`, `admin`, `service` | Raft plus what the log means: client sessions, de-duplication, egress rings, timers, the service's own proposals, admin requests, all applied to a `Service`. |
+| Raft | `raft/`: `election`, `replication`, `membership`, `snapshots`, `entries`, `reads` | Sans-IO Raft over opaque records: pre-vote elections, replication, commit, membership changes, leadership transfer, snapshots sent to followers, reads confirmed without the log. |
+| Node | `node/`: `sessions`, `ring`, `apply`, `queries`, `state`, `admin`, `service` | Raft plus what the log means: client sessions, de-duplication, egress rings, timers, the service's own proposals, queries, admin requests, all carried out on a `Service`. |
 | Storage | `log.rs`, `meta.rs`, `snapshot.rs` | The log in segment files, the term and vote in two alternating slots, snapshot files written whole or not at all. |
 | Driver | `driver.rs` | Runs a `Node` on tokio: listeners for peers, clients and operators, the disk on blocking threads, the batch loop. |
 | Capture | `capture.rs` | A node's snapshot and log from it to its commit index, made by the driver when asked; and replayed offline through a `Node` that isn't running Raft. |
@@ -313,8 +313,8 @@ later term.
 | Formats on disk | `codec.rs` (records), `log.rs`, `meta.rs`, `snapshot.rs`. |
 | How a gateway finds the leader and resends | `client.rs`, and `ClusterClient` in `remote.rs`. |
 | Reads without the log | `raft/reads.rs` (confirming a read), `node/queries.rs` (answering it), `Client::query`. |
-| Settings | `raft::Config`, `node::Config` and `driver::Config`, and their defaults in `cli.rs`. |
-| Limits | The `MAX_` constants in `codec.rs`, `raft/mod.rs`, `node/mod.rs`, `client.rs`, `remote.rs`, `log.rs` and `driver.rs`. |
+| Settings | `raft::Config`, `node::Config` and `driver::Config`, their defaults in `node::Config::new` and `driver::Config::new`, and `serve`'s flags in `cli.rs`. |
+| Limits | The `MAX_` constants in `codec.rs`, `raft/`, `node/`, `client.rs`, `remote.rs`, `log.rs` and `driver.rs`. |
 | The generated codecs | `turbofan-sbe`'s `codegen/`; its checked-in test codecs are rewritten with `SBE_REGENERATE=1`. |
 
 ## Left out on purpose
@@ -336,12 +336,18 @@ later term.
 | Unit tests | each module | Each rule, against the sans-IO `Raft`, `Node` and `Client`. |
 | Deterministic simulation | `tests/sim.rs` | Lost, repeated or reordered messages, responses and timers, and one client's message applied before another's answered ahead of it, under delays, drops, partitions, crashes mid-batch, nodes paused, clocks skewed and stepped, slow disks, rot, membership changes, transfers and rolling upgrades; replayable from `SIM_SEED`. |
 | Model checking | `tla/Raft.tla` (`scripts/tla.sh`) | Every interleaving, not a sample, of three voters under Raft's own rules, through lost, repeated and reordered messages: to two terms, an entry each, and one crash that tears a log's tail. Checks one leader a term, log matching, leader completeness and that no index is committed twice; without the votes doubt costs, it finds a leader missing a committed entry. Five voters, two in doubt at once, is too large to search to the end (clean through depth 22 of it); one run of it, step by step (`MCDoubtTwoTrace`, under a second), shows a vote more for any doubt, not one for each, electing a leader missing a committed entry, and the rule refusing it. Changes of members, every interleaving of them, on three servers (two voters and a third node to join, to two terms, two changes: adding, removing or changing the role of a voter or a learner, and one torn crash; `MCMembersThree`, 43 minutes): counting a learner's ack towards a commit, or its vote towards an election, or a sole voter in doubt electing itself, it finds a leader missing a committed entry. Four servers (`scripts/tla.sh membersSmall`, no crash) take days to finish; 21 hours of it found no violation. Wider ones of members (`MCMembers`, and `MCMembersSim`, a simulation) aren't yet shown to catch anything. Reads (`raft/reads.rs`): each answered at a state holding every write completed and every read answered before it came in. Answering before an entry of the leader's term commits, it finds a read missing a write (depth 22). Runs too deep for a search, step by step (`MCReadsTrace`, under a second), show a read missing a write without a voter refusing other candidates while a lease rests on it, or without the lease given up on a transfer, or counting the round in flight, and the rules refusing each. The lease's clocks are an order there: a voter stops refusing only once every lease resting on it has ended. Every interleaving of three voters, two terms and two entries is searched by rounds (`MCReads`, 40 minutes, no violation); a lease (`MCLease`) and a transfer (`MCTransfer`) are too large to search to the end (clean through depths 30 and 26 of them, 5 and 3 hours). Snapshots (`raft/snapshots.rs`): compacting a log, a leader sending its snapshot, installing it, and restarting from it, through a torn crash (`MCSnapshots`, every interleaving of three voters, two terms, two entries and two snapshots, 4.5 hours). Installing a snapshot by replacing a log that holds its last entry, which drops entries acked past it, or ending a doubt on a snapshot of a term no later than the restart's, it finds a leader missing a committed entry (depth 24). Promotion and restore, which give up safety on purpose, aren't modelled: the spec says which properties survive them. Run by hand (hours, or days), after changing `raft/`. |
-| A real cluster | `tests/cluster.rs` | Mistakes in the driver: three nodes over TCP and files, killed and restarted, joining and leaving, with tokens; and over TLS, refusing who has no certificate or the wrong one. |
+| Proofs | `veil/`, `aeneas/` (Lean, by hand) | What a bounded search can't reach. Veil, of abstractions of `Raft.tla`, for any number of servers: one leader a term and leader completeness, through torn crashes and the doubt rule, five voters with two in doubt among them (`Logs`), and that no node truncates what it knows committed (`Commits`). Through changes of members the proof isn't finished ([#46](https://github.com/jrogers/turbofan/issues/46)). Aeneas, of `raft/`'s own pure decisions (winning an election, granting a vote, the quorum's index, what may commit, renewing a lease, taking a record), translated from the Rust: each does as its rule in `Raft.tla` says. |
+| A real cluster | `tests/cluster.rs` | Mistakes in the driver: three nodes over TCP and files, killed and restarted, joining and leaving, with tokens; and over TLS, refusing who has no certificate or the wrong one. `tests/spin.rs` runs one with `Config::spin`. |
+| Soak | `tests/soak.rs` | Messages lost, repeated or left unanswered by the driver, the client or TLS, with busy clients through failovers, partitions, paused leaders and faulted client links; ten minutes each night. |
+| Jepsen | `jepsen/` (`scripts/aws-jepsen.sh`, `jepsen/docker.sh`), `examples/list_append.rs` | Histories that aren't strictly serializable, under partitions, packet faults, kills, pauses, clock faults, changes of members and writes lost unsynced. Run by hand. |
+| Old versions | `tests/golden.rs` | A snapshot, data directory or frame a released version wrote that this one can't read. |
 | Fuzzing | `fuzz/` (`scripts/fuzz.sh`) | Panics on what the network sends: frames and records (`decode`), and any sequence of client and admin steps against a node (`client`). |
 | Codecs | `turbofan-sbe/tests/sbe.rs` | Generated code that differs from what's checked in, or from real-logic's SBE codecs' bytes. |
 | Benchmark | `benches/cluster.rs` | Throughput, and latency to p99.9, of three nodes over TCP and synced files, and of the core alone in memory; CI puts each run's in its summary. |
 
 `scripts/check.sh` runs fmt, clippy (the fuzz crate's too), the tests (16 simulation seeds),
-rustdoc and `cargo deny`. CI runs the same on every push, less the fuzz build and the
-simulation, and runs the benchmark too. `SIM_SEEDS=1000 cargo test -p turbofan
+rustdoc, that no 0.x dependency's type is in the public API, `cargo deny` and `cargo semver-checks`.
+CI runs the same on every push, in several jobs, and the tests on the oldest Rust supported, mutation
+testing of what changed (`scripts/mutants.sh`) and the benchmark too. Each night it runs fresh
+simulation seeds, the soak and the fuzz targets. `SIM_SEEDS=1000 cargo test -p turbofan
 --release --test sim` runs more seeds.

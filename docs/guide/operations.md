@@ -10,14 +10,15 @@ in [Members][membership], with `TURBOFAN_ADMIN_TOKEN` set.
 ```sh
 $ my-service status --admin 10.0.0.1:7201
 leader 2, last index 1830412, commit index 1830412
+protocol 1, service version 0
 member 1 voter: matched 1830412, 0 behind
 member 2 voter: matched 1830412, 0 behind
 member 3 voter: matched 1830398, 14 behind
 member 4 learner: matched 1790002, 40410 behind
 ```
 
-It's the cluster as its leader knows it: the end of the leader's log, its commit index, and how
-far each member has the log. Use it to tell that a node has caught up before relying on it: after
+It's the cluster as its leader knows it: the end of the leader's log, its commit index, the versions
+active (see [Upgrades][upgrades]), and how far each member has the log. Use it to tell that a node has caught up before relying on it: after
 a restart, before restarting the next, before making a learner a voter.
 
 ## Snapshots
@@ -164,7 +165,7 @@ built on another version of `metrics` than 0.25, they go nowhere. The main ones:
 | `turbofan_plain_connections{listener}` | With `--tls-plain`, the connections taken on plain TCP beside TLS, on the `peer` or `client` listener (see [Running a cluster][running]). |
 | `turbofan_persist_latency_seconds`, `turbofan_commit_latency_seconds`, `turbofan_apply_latency_seconds` | On the leader, how long its entries take to be durable on its own disk, committed, and applied and answered. |
 
-`src/metrics.rs` lists them all. Worth an alert:
+The `turbofan::metrics` module's docs list them all. Worth an alert:
 
 - **No leader**, or the leader changing often: `turbofan_leader` 0, or `turbofan_term` climbing.
   A node that can't reach the others stands for election over and over.

@@ -14,8 +14,8 @@ and `--tls-key`. `Admin` is the same in code.
 A **voter** votes in elections, may lead, and counts toward the majority that commits an entry.
 A **learner** takes the log and snapshots, and applies them, but never votes or stands, and the
 cluster's commits don't wait for it. A learner is a copy of the state that costs the cluster
-nothing: a standby in another region, a node catching up before it becomes a voter, or a replica
-to read from.
+nothing: a standby in another region, or a node catching up before it becomes a voter. It doesn't
+answer clients' queries: only the leader does.
 
 Three voters keep going with one down; five, with two. An even number buys nothing: four voters
 need three for a majority, and so survive only one failure, as three do.

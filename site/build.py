@@ -13,7 +13,7 @@ Called by scripts/site.sh, which runs mdBook after it:
 Then, with --finish, after mdBook has built the book into OUT/guide:
 
 - each page's description, which mdBook leaves empty, for search results.
-- for language models: each page's markdown beside its HTML (guide/first-session.md), with the
+- for language models: each page's markdown beside its HTML (guide/first-service.md), with the
   examples' hidden lines shown so they're whole programs; OUT/llms.txt, an index of them; and
   OUT/llms-full.txt, the whole book in one file.
 

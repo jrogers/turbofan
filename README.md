@@ -16,8 +16,8 @@
 </p>
 
 > [!WARNING]
-> **Pre-1.0, and not used in production yet.** It's simulated, fuzzed and tested over a real
-> network, but its APIs will change. It is provided as is, without warranty of any kind.
+> **Pre-1.0, and not used in production yet.** It's simulated, model-checked, fuzzed and tested over a
+> real network, but its APIs will change. It is provided as is, without warranty of any kind.
 
 **Turbofan** is a set of Rust components for building fault-tolerant systems. It has the aims of being safe,
 thoroughly tested, and fast.
@@ -101,7 +101,8 @@ cargo run --example counter -- serve --id 1 --data /tmp/counter/1 \
 
 Run the same command for nodes 2 and 3. The same binary's other commands operate the cluster:
 `status`, `snapshot`, `add-member`, `remove-member`, `set-role`, `transfer-leadership`,
-`activate`, `promote`, `shutdown`, and `capture` and `replay` (a node's log, replayed offline).
+`activate`, `promote`, `shutdown`, `restore` (a new cluster from a snapshot), and `capture` and
+`replay` (a node's log, replayed offline).
 
 ## Clients
 
@@ -156,10 +157,18 @@ before appending.
 - **Fuzzing:** `crates/turbofan/fuzz` fuzzes what the cluster reads from the network, with `scripts/fuzz.sh`.
 - **Real network and disk:** `crates/turbofan/tests/cluster.rs` runs three nodes over real TCP and real files. While
   a client keeps sending, it kills each node in turn (the leader among them) and restarts it from
-  disk.
+  disk. `tests/soak.rs` keeps clients busy through failovers, partitions and pauses, for ten minutes a night.
+- **Jepsen:** `jepsen/` checks strict serializability under partitions, kills, pauses, clock faults and changes of
+  members, on real machines (`scripts/aws-jepsen.sh`).
+- **Formal verification:** Raft's rules, with Turbofan's own for damaged logs, changes of members, reads and
+  snapshots, are model-checked in TLA+ (`crates/turbofan/tla`), on small clusters. In Lean, one leader a term and
+  leader completeness are proved for any number of servers, with fixed members (`veil`), on a model of the rules;
+  and the Rust's own decisions on votes, commits and leases are proved to follow them (`aeneas`). The proof through
+  changes of members isn't finished ([#46](https://github.com/jrogers/turbofan/issues/46)).
+  [ARCHITECTURE.md](https://github.com/jrogers/turbofan/blob/main/docs/ARCHITECTURE.md#how-its-tested) says what each covers.
 
 ```sh
-scripts/check.sh   # fmt, clippy -D warnings, tests, rustdoc, cargo deny
+scripts/check.sh   # fmt, clippy -D warnings, tests, rustdoc, public API checks, cargo deny
 SIM_SEEDS=1000 cargo test -p turbofan --release --test sim   # a longer simulation
 scripts/fuzz.sh    # fuzz the cluster's network inputs (nightly and cargo-fuzz)
 ```
