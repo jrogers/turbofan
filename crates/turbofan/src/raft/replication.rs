@@ -36,7 +36,7 @@ impl Raft {
             ends.push(at);
         }
         if let Some(first) = first {
-            self.fetched.push(Fetched { first, bytes: records[..at].to_vec(), ends });
+            self.fetched.push(Run { first, bytes: records[..at].to_vec(), ends });
         }
     }
 
@@ -109,7 +109,7 @@ impl Raft {
                 Take::Replace => self.truncate_from(record.index),
                 Take::Append => {}
             }
-            self.append(bytes.to_vec());
+            self.append(record, Some(bytes));
         }
         Some(prev + u64::from(m.count()))
     }
@@ -311,13 +311,13 @@ impl Raft {
         }
     }
 
-    /// Appends the record `bytes` encode, checked as they came in.
-    pub(super) fn append(&mut self, bytes: Vec<u8>) {
-        let (Record { index, term, .. }, _) = Record::decode_trusted(&bytes);
-        assert_eq!(index, self.last_index() + 1);
+    /// Appends `record`: as `encoded`, if it came in so and was checked then.
+    pub(super) fn append(&mut self, record: Record<'_>, encoded: Option<&[u8]>) {
+        let term = record.term;
+        assert_eq!(record.index, self.last_index() + 1);
         assert!(term >= self.last_term());
         let configs = self.log.configs.len();
-        let bytes = self.log.push_encoded(bytes);
+        let bytes = self.log.push_encoded(record, encoded);
         match self.out.persist.last_mut() {
             Some(Persist::Append(batch)) => batch.extend_from_slice(bytes),
             _ => self.out.persist.push(Persist::Append(bytes.to_vec())),

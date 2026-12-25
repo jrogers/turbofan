@@ -1,3 +1,4 @@
+use super::entries::BLOCK_BYTES;
 use super::*;
 
 const MS: u64 = 1_000_000;
@@ -2033,7 +2034,7 @@ fn records_read_back_are_found_each_whole() {
             Some(*at)
         })
         .collect::<Vec<_>>();
-    let run = Fetched { first: 1, bytes: records.concat(), ends };
+    let run = Run { first: 1, bytes: records.concat(), ends };
     for (index, record) in (1..).zip(&records) {
         assert_eq!(run.record(index), Some(&record[..]));
     }
@@ -2054,66 +2055,85 @@ fn a_trimmed_log_keeps_the_terms_of_what_is_left() {
     assert!(log.terms.is_empty());
 }
 
-/// Records trimmed and not yet freed are no longer the log's, whatever is done to it meanwhile:
-/// what's left reads, truncates and grows as if they were gone. They count towards what's held, and
-/// go before any of the log's own.
+/// The log's records are those of a plain list of them, whatever is appended, truncated, trimmed
+/// and evicted, across blocks and in the middle of one; and its blocks are only those they need.
 #[test]
-fn trimmed_records_are_freed_later_and_out_of_the_log_at_once() {
-    let mut log = entries(&[1; 8]);
-    let size = log.bytes / 8;
-    log.trim_to(5);
-    assert_eq!((log.records.len(), log.bytes), (8, 8 * size), "none freed yet");
-    let indices = |log: &Entries| -> Vec<u64> {
-        (0..12).filter_map(|i| log.record(i).map(|r| Record::decode_trusted(r).0.index)).collect()
+fn records_in_blocks_are_a_list_of_records() {
+    let mut rng = 1_u64;
+    let mut below = |n: u64| {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (rng >> 33) % n
     };
-    assert_eq!((indices(&log), log.last()), (vec![6, 7, 8], 8));
-
-    log.truncate_from(8);
-    assert_eq!((indices(&log), log.last(), log.bytes), (vec![6, 7], 7, 7 * size));
-    log.push(Record { term: 2, index: 8, payload: b"x" });
-    assert_eq!((indices(&log), log.last(), log.term_at(8)), (vec![6, 7, 8], 8, Some(2)));
-    assert_eq!(log.bytes, 6 * size, "two freed for the one appended");
-
-    log.free_trimmed(1);
-    assert_eq!((indices(&log), log.bytes), (vec![6, 7, 8], 5 * size), "no more than asked");
-    log.evict(8, 4 * size);
-    assert_eq!((indices(&log), log.bytes), (vec![6, 7, 8], 4 * size), "those trimmed first");
-    log.evict(8, 2 * size);
-    assert_eq!((indices(&log), log.bytes), (vec![7, 8], 2 * size), "then the log's");
-
-    log.trim_to(8);
-    assert_eq!((indices(&log), log.last()), (vec![], 8), "trimmed whole");
-    log.free_trimmed(usize::MAX);
-    assert_eq!((log.records.len(), log.bytes), (0, 0));
-    log.push(Record { term: 2, index: 9, payload: b"x" });
-    assert_eq!(indices(&log), [9]);
+    let mut log = Entries::default();
+    // The first entry's index, that of the first record in memory, and every record from then on.
+    let (mut first, mut window_first, mut model) = (1, 1, VecDeque::<Vec<u8>>::new());
+    let mut blocks_max = 0;
+    for _ in 0..4000 {
+        let last = window_first + crate::widen(model.len()) - 1;
+        match below(20) {
+            0 => {
+                let index = first + below(last + 2 - first);
+                log.truncate_from(index);
+                model.truncate(usize::try_from(index.saturating_sub(window_first)).unwrap());
+                window_first = window_first.min(index);
+            }
+            1 => {
+                // Now and then past the last entry, as a snapshot installed may be.
+                let index = first - 1 + below(last + 3 - first);
+                log.trim_to(index);
+                first = first.max(index + 1);
+                model.drain(..usize::try_from(first.saturating_sub(window_first)).unwrap().min(model.len()));
+                window_first = window_first.max(first);
+            }
+            2 => {
+                let (index, max) = (last.saturating_sub(below(4)), usize::try_from(below(2_000_000)).unwrap());
+                log.evict(index, max);
+                while window_first <= index && model.iter().map(Vec::len).sum::<usize>() > max {
+                    model.pop_front();
+                    window_first += 1;
+                }
+            }
+            _ => {
+                let len = [0, 64, 5000, 30_000, codec::MAX_PAYLOAD_BYTES - 1, codec::MAX_PAYLOAD_BYTES];
+                let payload = vec![b'x'; len[usize::try_from(below(12)).unwrap().saturating_sub(6)]];
+                let record = Record { term: 1, index: last + 1, payload: &payload };
+                let mut bytes = Vec::new();
+                record.encode_into(&mut bytes);
+                assert_eq!(log.push_encoded(record, (below(2) == 0).then_some(&bytes[..])), bytes);
+                model.push_back(bytes);
+            }
+        }
+        let last = window_first + crate::widen(model.len()) - 1;
+        assert_eq!((log.first, log.window_first, log.last()), (first, window_first, last));
+        assert_eq!(log.bytes, model.iter().map(Vec::len).sum::<usize>());
+        assert_eq!((log.record(window_first - 1), log.record(last + 1)), (None, None));
+        for index in [window_first, last, window_first + below(last + 2 - window_first)] {
+            let expected = index.checked_sub(window_first).and_then(|i| model.get(usize::try_from(i).unwrap()));
+            assert_eq!(log.record(index), expected.map(Vec::as_slice), "record {index}");
+        }
+        // Any two in a row are over a block together; the first and the last may hold next to nothing.
+        assert!(log.blocks.len() <= 2 * (log.bytes / BLOCK_BYTES) + 3, "{} blocks", log.blocks.len());
+        blocks_max = blocks_max.max(log.blocks.len());
+    }
+    assert!(blocks_max > 3, "of several blocks: {blocks_max}");
 }
 
-/// A snapshot's records are freed over the turns after it, a bounded number each, until none are
-/// left, though nothing more is proposed.
+/// A block is filled to its limit and no further, and never grows, which would copy it; a snapshot
+/// frees all but the last, which goes on being filled.
 #[test]
-fn a_snapshot_frees_its_records_a_few_a_turn() {
-    let mut rafts = cluster(1);
-    let raft = &mut rafts[0];
-    raft.on_tick(1000 * MS);
-    flush(raft);
-    for _ in 0..3 * MAX_FREED_A_TURN {
-        raft.propose(b"x");
+fn a_block_is_filled_to_its_limit() {
+    for (over, blocks) in [(0, 1), (1, 2)] {
+        let mut log = Entries::default();
+        // Eight records of an eighth of a block, the last one's length `over` it.
+        for index in 1..=8 {
+            let len = BLOCK_BYTES / 8 - codec::RECORD_HEADER + if index == 8 { over } else { 0 };
+            log.push(Record { term: 1, index, payload: &vec![b'x'; len] });
+        }
+        assert_eq!(log.blocks.len(), blocks, "{over} bytes over");
+        assert!(log.blocks.iter().all(|block| block.bytes.capacity() == BLOCK_BYTES));
+        log.trim_to(8);
+        assert_eq!((log.blocks.len(), log.bytes, log.last()), (1, 0, 8));
     }
-    flush(raft);
-    let (index, held) = (raft.commit_index(), raft.log.records.len());
-    assert_eq!(index, raft.last_index(), "committed, for the snapshot");
-    let members = raft.members_at(index);
-    raft.on_snapshot_saved(Snapshot { index, term: raft.term(), len: 1, checksum: 0, members });
-    let left: Vec<usize> = (0..5)
-        .map(|_| {
-            raft.take_outputs();
-            raft.log.records.len()
-        })
-        .collect();
-    let expected = [1, 2, 3, 4, 5].map(|turns| held.saturating_sub(turns * MAX_FREED_A_TURN));
-    assert_eq!(left, expected);
-    assert_eq!((left[4], raft.log.bytes), (0, 0));
 }
 
 /// An append carries records up to `MAX_APPEND_BYTES` exactly, and the next goes in another.

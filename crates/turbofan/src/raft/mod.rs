@@ -92,6 +92,7 @@ mod replication;
 mod snapshots;
 
 pub use entries::Entries;
+use entries::Run;
 pub use reads::{MAX_WAITING_READS, ReadIndex};
 
 /// A cluster member's ID, from 1.
@@ -157,16 +158,6 @@ pub const MAX_READ_BYTES: usize = MAX_APPEND_BYTES;
 
 const _: () = assert!(MAX_APPEND_BYTES < codec::MAX_FRAME_BYTES - 1024);
 const _: () = assert!(MAX_IN_FLIGHT >= crate::widen(MAX_ENTRIES_PER_APPEND));
-
-/// How many records dropped from the log are freed for each one appended: more than one, so that what
-/// a snapshot drops, hundreds of thousands, is gone well before the next, however busy the node.
-/// Freed by the turn alone, they piled up to [`Config::log_window_bytes`] under full load.
-const MAX_FREED_AN_APPEND: usize = 2;
-const _: () = assert!(MAX_FREED_AN_APPEND > 1, "freed faster than appended");
-
-/// And how many each time the outputs are taken, for a node with nothing to append: under a
-/// microsecond of work.
-const MAX_FREED_A_TURN: usize = 32;
 
 /// The longest timeout a configuration may give: far beyond any sensible one, and far enough
 /// under `u64::MAX` nanoseconds that the cluster's clock plus one can't overflow.
@@ -482,26 +473,6 @@ struct Peer {
     lease_round: u64,
 }
 
-/// A run of whole records read back from disk, kept as read: one buffer, not one for each.
-#[derive(Debug)]
-struct Fetched {
-    /// The index of the first.
-    first: u64,
-    bytes: Vec<u8>,
-    /// Where each record ends in `bytes`, in order.
-    ends: Vec<usize>,
-}
-
-impl Fetched {
-    /// The record at `index`, if the run has it.
-    fn record(&self, index: u64) -> Option<&[u8]> {
-        let i = usize::try_from(index.checked_sub(self.first)?).ok()?;
-        let end = *self.ends.get(i)?;
-        let start = i.checked_sub(1).map_or(0, |before| self.ends[before]);
-        Some(&self.bytes[start..end])
-    }
-}
-
 /// A leadership transfer under way.
 #[derive(Debug, Clone, Copy)]
 struct Transfer {
@@ -574,7 +545,7 @@ pub struct Raft {
     unapplied: VecDeque<(u64, u64)>,
     uncommitted_bytes: usize,
     /// Runs of records read back from disk, until the next [`Raft::take_outputs`].
-    fetched: Vec<Fetched>,
+    fetched: Vec<Run>,
     durable: u64,
     commit: u64,
     peers: Vec<Peer>,
@@ -834,9 +805,7 @@ impl Raft {
             return None;
         }
         let index = self.last_index() + 1;
-        let mut bytes = Vec::with_capacity(codec::RECORD_HEADER + payload.len());
-        Record { term: self.meta.term, index, payload }.encode_into(&mut bytes);
-        self.append(bytes);
+        self.append(Record { term: self.meta.term, index, payload }, None);
         self.proposed_at.push_back((index, self.now, payload.len()));
         self.unpersisted.push_back((index, self.now));
         self.unapplied.push_back((index, self.now));
@@ -980,7 +949,6 @@ impl Raft {
         self.fetched.clear();
         self.fetched_chunks.clear();
         self.shared_append = None;
-        self.log.free_trimmed(MAX_FREED_A_TURN);
         if self.sole_voter_undurable() {
             self.out.sends.append(&mut self.out.appends);
         }

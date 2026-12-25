@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// The most a block of records holds: several of the largest, so that little of one goes unused.
+pub(super) const BLOCK_BYTES: usize = 256 << 10;
+const _: () = assert!(BLOCK_BYTES > 3 * codec::MAX_RECORD_BYTES);
+
 /// The log since the snapshot: every entry's term, and the records of the latest. Older records
 /// are on disk only.
 #[derive(Debug)]
@@ -10,15 +14,17 @@ pub struct Entries {
     pub(super) first: u64,
     /// Where each run of entries of one term starts, and its term; empty for an empty log.
     pub(super) terms: Vec<(u64, u64)>,
-    /// The index of the first record in memory that's still the log's, `records[trimmed]`; the
-    /// records run to the last entry.
+    /// The index of the first record kept in memory; they run to the last entry.
     pub(super) window_first: u64,
-    pub(super) records: VecDeque<Vec<u8>>,
-    /// How many of `records`, at the front, [`Entries::trim_to`] dropped from the log and are still
-    /// to be freed: a few at a time, by [`Entries::free_trimmed`], as others are appended
-    /// ([`MAX_FREED_AN_APPEND`]) and over the turns.
-    trimmed: usize,
-    /// Of all of `records`, those trimmed too.
+    /// The records, in blocks of up to [`BLOCK_BYTES`], each block's following the one's before. The
+    /// first may start before `window_first`: it's freed whole, once all it holds is dropped. The
+    /// last is kept even then, if the next record continues it.
+    ///
+    /// Not a buffer for each: a snapshot drops hundreds of thousands. Freed at once, they held the
+    /// node up for milliseconds; a few at a time, they cost a tenth of the throughput, likely as
+    /// new records were then written to memory long out of the cache.
+    pub(super) blocks: VecDeque<Run>,
+    /// Of the records from `window_first` on.
     pub(super) bytes: usize,
     /// The `Members` entries, by index.
     pub(super) configs: Vec<(u64, Vec<Member>)>,
@@ -34,8 +40,8 @@ impl Default for Entries {
 
 impl Entries {
     pub(super) fn starting_at(first: u64) -> Self {
-        let (terms, records, configs) = (Vec::new(), VecDeque::new(), Vec::new());
-        Self { first, terms, window_first: first, records, trimmed: 0, bytes: 0, configs, doubt: false }
+        let (terms, blocks, configs) = (Vec::new(), VecDeque::new(), Vec::new());
+        Self { first, terms, window_first: first, blocks, bytes: 0, configs, doubt: false }
     }
 
     /// The log on disk dropped a damaged tail on restart ([`crate::log::Log::in_doubt`]), which
@@ -73,7 +79,7 @@ impl Entries {
     }
 
     pub(super) fn last(&self) -> u64 {
-        self.window_first + crate::widen(self.records.len() - self.trimmed) - 1
+        self.blocks.back().map_or(self.window_first, Run::next) - 1
     }
 
     /// Which of `terms` holds `index`, which is in the log.
@@ -88,22 +94,25 @@ impl Entries {
     }
 
     pub(super) fn record(&self, index: u64) -> Option<&[u8]> {
-        let i = usize::try_from(index.checked_sub(self.window_first)?).ok()?;
-        self.records.get(self.trimmed + i).map(Vec::as_slice)
+        if index < self.window_first {
+            return None;
+        }
+        // Nearly always one of the latest.
+        let block = match self.blocks.back() {
+            Some(last) if last.first <= index => last,
+            _ => &self.blocks[self.blocks.partition_point(|block| block.first <= index).checked_sub(1)?],
+        };
+        block.record(index)
     }
 
     /// Appends `record`, returning its bytes as stored and shipped.
     pub(super) fn push(&mut self, record: Record<'_>) -> &[u8] {
-        let mut bytes = Vec::with_capacity(codec::RECORD_HEADER + record.payload.len());
-        record.encode_into(&mut bytes);
-        self.push_encoded(bytes)
+        self.push_encoded(record, None)
     }
 
-    /// Appends the record `bytes` encode, which were checked as they came in, returning them:
-    /// not encoded again, which would sum their checksum again.
-    pub(super) fn push_encoded(&mut self, bytes: Vec<u8>) -> &[u8] {
-        let (record, len) = Record::decode_trusted(&bytes);
-        debug_assert_eq!(len, bytes.len(), "one record");
+    /// Appends `record`, returning its bytes as stored and shipped: `encoded`, if it came in so and
+    /// was checked then, not encoded again, which would sum its checksum again.
+    pub(super) fn push_encoded(&mut self, record: Record<'_>, encoded: Option<&[u8]>) -> &[u8] {
         assert_eq!(record.index, self.last() + 1, "records continue the log");
         if self.terms.last().is_none_or(|&(_, term)| term != record.term) {
             self.terms.push((record.index, record.term));
@@ -119,33 +128,46 @@ impl Entries {
                 .collect();
             self.configs.push((record.index, members));
         }
-        self.free_trimmed(MAX_FREED_AN_APPEND);
-        self.bytes += bytes.len();
-        self.records.push_back(bytes);
-        self.records.back().expect("just pushed")
+        let len = codec::RECORD_HEADER + record.payload.len();
+        if self.blocks.back().is_none_or(|block| block.bytes.len() + len > BLOCK_BYTES) {
+            // All its room at once: growing would copy it.
+            let bytes = Vec::with_capacity(BLOCK_BYTES);
+            self.blocks.push_back(Run { first: record.index, bytes, ends: Vec::new() });
+        }
+        let block = self.blocks.back_mut().expect("just pushed");
+        let start = block.bytes.len();
+        match encoded {
+            Some(encoded) => block.bytes.extend_from_slice(encoded),
+            None => record.encode_into(&mut block.bytes),
+        }
+        debug_assert_eq!(block.bytes.len(), start + len, "one record");
+        block.ends.push(block.bytes.len());
+        self.bytes += len;
+        &block.bytes[start..]
     }
 
     /// Removes the entries from `index` on. After a restart, their records may be on disk only.
     pub(super) fn truncate_from(&mut self, index: u64) {
         assert!(index >= self.first);
-        let keep = usize::try_from(index.saturating_sub(self.window_first)).expect("in the log");
-        for record in self.records.drain((self.trimmed + keep).min(self.records.len())..) {
-            self.bytes -= record.len();
+        while let Some(block) = self.blocks.back_mut() {
+            self.bytes -= block.bytes.len() - block.start_of(index.max(self.window_first));
+            if block.first < index {
+                block.truncate_from(index);
+                break;
+            }
+            self.blocks.pop_back();
         }
         self.window_first = self.window_first.min(index);
         self.terms.retain(|&(first, _)| first < index);
         self.configs.retain(|&(at, _)| at < index);
     }
 
-    /// Drops the entries up to `index`, which a snapshot covers. Their records are freed later:
-    /// hundreds of thousands at once held the node up for milliseconds, at every snapshot.
+    /// Drops the entries up to `index`, which a snapshot covers.
     pub(super) fn trim_to(&mut self, index: u64) {
         if index < self.first {
             return;
         }
-        let drop = usize::try_from((index + 1).saturating_sub(self.window_first)).expect("in the log");
-        self.trimmed = (self.trimmed + drop).min(self.records.len());
-        self.window_first = self.window_first.max(index + 1);
+        self.drop_before(self.window_first.max(index + 1));
         self.first = index + 1;
         self.configs.retain(|&(at, _)| at > index);
         // The runs that start by `first`, but the last of them, which holds it.
@@ -167,25 +189,66 @@ impl Entries {
     }
 
     /// Lets the records up to `index` leave memory, oldest first, while there are more than
-    /// `max_bytes`: those trimmed go before any of the log's.
+    /// `max_bytes`.
     pub(super) fn evict(&mut self, index: u64, max_bytes: usize) {
-        while self.bytes > max_bytes && (self.trimmed > 0 || self.window_first <= index) {
-            if self.trimmed > 0 {
-                self.free_trimmed(1);
-            } else {
-                let record = self.records.pop_front().expect("the window holds index");
-                self.bytes -= record.len();
-                self.window_first += 1;
-            }
+        while self.bytes > max_bytes && self.window_first <= index {
+            self.drop_before(self.window_first + 1);
         }
     }
 
-    /// Frees up to `max` of the records [`Entries::trim_to`] dropped.
-    pub(super) fn free_trimmed(&mut self, max: usize) {
-        for _ in 0..max.min(self.trimmed) {
-            let record = self.records.pop_front().expect("those trimmed are at the front");
-            self.bytes -= record.len();
-            self.trimmed -= 1;
+    /// Drops the records before `first`, which none kept is, and frees the blocks that held only
+    /// those: but for the last, if the record at `first` would continue it.
+    fn drop_before(&mut self, first: u64) {
+        while let Some(block) = self.blocks.front() {
+            let to = first.min(block.next());
+            self.bytes -= block.start_of(to) - block.start_of(self.window_first);
+            self.window_first = to;
+            if first < block.next() || (first == block.next() && self.blocks.len() == 1) {
+                return;
+            }
+            self.blocks.pop_front();
         }
+        self.window_first = first;
+    }
+}
+
+/// A run of whole records in one buffer, not one for each: a block of the log's, or some read back
+/// from disk, kept as read.
+#[derive(Debug)]
+pub(super) struct Run {
+    /// The index of the first.
+    pub(super) first: u64,
+    pub(super) bytes: Vec<u8>,
+    /// Where each record ends in `bytes`, in order.
+    pub(super) ends: Vec<usize>,
+}
+
+impl Run {
+    /// The index after its last record's.
+    fn next(&self) -> u64 {
+        self.first + crate::widen(self.ends.len())
+    }
+
+    /// Where the record at `index` starts in `bytes`: at 0, for one before the first.
+    ///
+    /// # Panics
+    ///
+    /// If it's past [`Run::next`].
+    fn start_of(&self, index: u64) -> usize {
+        let i = usize::try_from(index.saturating_sub(self.first)).expect("in the run");
+        i.checked_sub(1).map_or(0, |before| self.ends[before])
+    }
+
+    /// The record at `index`, if the run has it.
+    pub(super) fn record(&self, index: u64) -> Option<&[u8]> {
+        let i = usize::try_from(index.checked_sub(self.first)?).ok()?;
+        let end = *self.ends.get(i)?;
+        Some(&self.bytes[self.start_of(index)..end])
+    }
+
+    /// Removes the records from `index` on, which is in the run or next.
+    fn truncate_from(&mut self, index: u64) {
+        self.bytes.truncate(self.start_of(index));
+        self.ends.truncate(usize::try_from(index - self.first).expect("in the run"));
     }
 }
