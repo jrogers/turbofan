@@ -771,6 +771,44 @@ fn a_follower_behind_the_window_is_sent_records_read_back() {
     assert_eq!(rafts[0].entry(1), None, "read records are kept for one round");
 }
 
+/// A probe's records, being read from disk, go with the log before a snapshot: the follower is
+/// sent that, and the leader, with nothing more heard, stops there. It started the snapshot again
+/// each round, reading and sending without end, and so couldn't finish a shutdown (a nightly
+/// simulation's seed 517742934420273).
+#[test]
+fn a_snapshot_over_a_probes_records_is_sent_once() {
+    let mut rafts = cluster(3);
+    rafts[0].config.log_window_bytes = 0;
+    let now = 1000 * MS;
+    elect(&mut rafts, &[1, 2, 3], 1, now);
+    for payload in [b"a", b"b", b"c"] {
+        rafts[0].propose(payload);
+        let sends = flush(&mut rafts[0]);
+        deliver(&mut rafts, &[1, 2], 1, sends, now);
+    }
+    rafts[0].on_applied(3);
+    // Node 3 has none of it, and refuses: probed, with the records to be read from disk.
+    rafts[0].on_tick(now + 50 * MS);
+    let (_, append) = flush(&mut rafts[0]).into_iter().find(|&(to, _)| to == NodeId(3)).unwrap();
+    rafts[2].on_message(NodeId(1), &decode(&append), now);
+    for (_, refusal) in flush(&mut rafts[2]) {
+        rafts[0].on_message(NodeId(3), &decode(&refusal), now);
+    }
+    assert!(rafts[0].peers.iter().any(|p| p.id == NodeId(3) && p.probe_read), "its records are being read");
+
+    let (members, term) = (rafts[0].members_at(3), rafts[0].term_at(3).unwrap());
+    rafts[0].on_snapshot_saved(Snapshot { index: 3, term, len: 1, checksum: 0, members });
+    let mut sent = 0;
+    for _ in 0..10 {
+        let out = rafts[0].take_outputs();
+        sent += out.sends.iter().filter(|&&(to, _)| to == NodeId(3)).count();
+        for SnapshotRead { index, offset } in out.snapshot_reads {
+            rafts[0].on_snapshot_read(index, offset, b"s");
+        }
+    }
+    assert_eq!(sent, 1, "the snapshot's one chunk, once");
+}
+
 /// A follower behind the leader's snapshot, but within the tail it keeps before it, is sent the
 /// log; without a tail, the snapshot. Restarted, the leader keeps the tail it has on disk.
 #[test]

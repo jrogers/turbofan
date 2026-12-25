@@ -22,6 +22,13 @@ a patch version (0.1.1) doesn't.
   guide's *A log in doubt*).
 - The guide no longer advises busy polling for a spinning node, for which it does nothing.
 
+### Fixed
+
+- A leader no longer sends a snapshot to a follower over and over, reading its disk all the while, when
+  the records it was reading to find where the follower's log matches went into that snapshot. It did
+  until the follower caught up, so with one that was down it went on, and couldn't finish a shutdown:
+  it stayed up, telling the nodes started again to stop.
+
 ## 0.15.2 (2026-12-25)
 
 ### Changed

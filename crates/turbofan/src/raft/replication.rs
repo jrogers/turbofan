@@ -213,6 +213,9 @@ impl Raft {
             return false;
         }
         if next < self.log.first {
+            // Its probe's records, if they were being read, went with the log before the snapshot:
+            // waiting for them still would start the snapshot again each round.
+            self.peers[peer].probe_read = false;
             self.resume_snapshot(peer);
             return false;
         }
