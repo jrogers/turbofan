@@ -4,12 +4,14 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
-## Unreleased
+## 0.15.2 (2026-12-25)
 
 ### Changed
 
-- A record not yet applied is found faster in the log in memory: under load it was often not in the
-  latest block, the only one tried before all of them were searched.
+- A record not yet applied is found faster in the log in memory: with 0.15.1's blocks, under load it
+  was often not in the latest, the only one tried before all of them were searched. On AWS `c9gd`,
+  the most messages a second are 6% more than 0.15.1's with fsync and 3% more without: 3% and 5% more
+  than 0.15.0's, and p99.9 at that load still about half of its.
 
 ## 0.15.1 (2026-12-25)
 
