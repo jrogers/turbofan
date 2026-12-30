@@ -407,17 +407,19 @@ trusted invariant [prev_greatest] elected L T0 ∧ tot.le T0 T ∧ T0 ≠ T → 
 
 -- Why: a log missing a committed entry misses one committed (no later) under a configuration
 -- near its own, so a quorum that elects it meets a quorum that acked that entry.
+-- `C1` is one whose own change the log has the commit before: else a deposed leader, changing its
+-- members, could have as witness one several changes on from its own.
 invariant [miss_near] (∃ L, elected L T) ∧ itot.le K (leaderLen T) ∧ committed T0 N ∧
     itot.le J N ∧ entry T0 J E ∧ ¬ (itot.le J K ∧ entry T J E) →
   ∃ T1 N1 C1, cmtIn T1 N1 C1 ∧ tot.le T1 T0 ∧ ¬ (itot.le N1 K ∧ entry T N1 T1) ∧
-    (C1 = cfgAt T K ∨ adj C1 (cfgAt T K) ∨ adj (cfgAt T K) C1)
+    (C1 = cfgAt T K ∨ adj C1 (cfgAt T K) ∨ adj (cfgAt T K) C1) ∧
+    (born C1 → itot.le (wN C1) K ∧ entry T (wN C1) (bT C1))
 
 #gen_spec
 
--- Parked (#46): `LeaderCompleteness` and `cmt_cfg` hold, given `miss_near`; no counterexample,
--- but cvc5 leaves `miss_near` (at `BecomeLeader`, `ChangeMembers` and `Commit`) and the
--- `BecomeLeader` assert unknown within the timeout. `#check_invariants` runs them, in about 40
--- minutes, and leaves `miss_near` at `ClientRequest` unknown too, proved here.
+-- `#check_invariants` (not run in the build) proves every check but those below, which cvc5 leaves
+-- unknown within the timeout: `miss_near` where the entries, commits or leaders change, and
+-- `BecomeLeader`'s assert. All but the first are proved in Lean alone.
 -- A client's entry is past the end of its leader's log, which every commit is within. cvc5 proves
 -- it from these invariants, but not, in time, with all of them in hand.
 prove_veil_invariant_goal ClientRequest miss_near using wp by
@@ -425,6 +427,410 @@ prove_veil_invariant_goal ClientRequest miss_near using wp by
   veil_intro_ho
   veil_fol !
   veil_smt
+
+-- At `ChangeMembers`, only the leader's log, up to its new entry, needs a new witness. Before
+-- the entry it had one, `C1`'s, of a later term, as this leader has each commit up to its own
+-- (`LeaderCompleteness`). That later leader has this one's commit `n`, under the configuration
+-- `c` changes; `C1` is that one, as otherwise `C1`'s change came after `n`, yet by a leader this
+-- log has a commit of, so by this one, which has made none since.
+prove_veil_invariant_goal ChangeMembers miss_near using wp by
+  rcases hinv with ⟨h_LeaderCompleteness, -, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, -, h_entry_sorted, -, -, -, -, -, -, -, -, -, -, -, -, -, h_committed_in, h_cmt_acked, -, h_cfg_matching, h_cfg_born, h_born_at, -, h_cfg_c0, h_cfg_from, h_cmt_cfg, -, -, -, -, -, -, -, -, -, -, -, -, h_miss_near⟩
+  intro hlead hle hne hnext hadj hfresh n hcmt hcfgn _ _ T K T0 N J E x hx hK hcom hJN hE hmiss
+  obtain ⟨hel, -, hlen⟩ := h_leader_log i hlead
+  simp only [hlen] at hle hne hnext hadj hcmt hcfgn
+  generalize st.currentTerm i = t at *
+  have hlt : ∀ I, TotalOrder.le I (st.leaderLen t) → ¬ j = I := fun I h e =>
+    hne (TotalOrder.le_antisymm _ _ hle (e ▸ h))
+  have hNT0 : TotalOrder.le N (st.leaderLen T0) := by
+    obtain ⟨C, hC⟩ := h_committed_in T0 N hcom
+    exact TotalOrder.le_trans _ _ _ (h_cmt_cfg _ _ _ hC).1 (h_cmt_cfg _ _ _ hC).2.1
+  have hE' : st.entry T0 J E = true := hE fun h1 h2 =>
+    absurd h2 (hlt J (h1 ▸ TotalOrder.le_trans _ _ _ hJN hNT0))
+  have hnc : ∀ T1 N1 C1, st.cmtIn T1 N1 C1 = true → ¬ c = C1 := fun T1 N1 C1 h e =>
+    hfresh _ _ ((h_cmt_cfg _ _ _ h).2.2.trans e.symm)
+  by_cases hTK : t = T ∧ j = K
+  case neg =>
+    have hK' : TotalOrder.le K (st.leaderLen T) := by
+      by_cases h : t = T
+      · rw [ite_eq_left h] at hK
+        subst h
+        rcases TotalOrder.le_total K (st.leaderLen t) with h1 | h1
+        · exact h1
+        · by_cases h2 : st.leaderLen t = K
+          · rw [h2]; exact TotalOrder.le_refl _
+          · exact absurd ⟨rfl, TotalOrder.le_antisymm _ _ (hnext K h1 h2) hK⟩ hTK
+      · rw [ite_eq_right h] at hK; exact hK
+    obtain ⟨T1, N1, C1, a, b, m, hnear, hb⟩ :=
+      h_miss_near T K T0 N J E x hx hK' hcom hJN hE' fun h => (hmiss h).2
+    refine ⟨T1, N1, C1, a, b, fun h => ⟨fun h1 h2 => ?_, m h⟩, ?_, fun hb' => ?_⟩
+    · exact absurd h2 (hlt N1 (h1 ▸ TotalOrder.le_trans _ _ _ h hK'))
+    · simpa only [ite_eq_right hTK] using hnear
+    · have h1 := hnc _ _ _ a
+      simp only [ite_eq_right h1]
+      exact ⟨(hb (hb' h1)).1, fun _ => (hb (hb' h1)).2⟩
+  obtain ⟨rfl, rfl⟩ := hTK
+  obtain ⟨T1, N1, C1, a, b, m, -, hb⟩ :=
+    h_miss_near t (st.leaderLen t) T0 N J E x hx (TotalOrder.le_refl _) hcom hJN hE'
+      fun h => (hmiss (TotalOrder.le_trans _ _ _ h hle)).2
+  obtain ⟨hc1, he1, -⟩ := h_cmt_acked _ _ _ a
+  have ht : ¬ TotalOrder.le T1 t := by
+    intro h
+    have h1 : st.entry t N1 T1 = true := by
+      by_cases h2 : T1 = t
+      · rw [h2] at he1 ⊢; exact he1
+      · exact h_LeaderCompleteness T1 N1 i t N1 T1 hc1 hel h h2 (TotalOrder.le_refl _) he1
+    have h3 := m (h_entry_index _ _ _ h1).2
+    rw [h1] at h3; cases h3
+  have hC1 : C1 = st.cfgAt t (st.leaderLen t) := by
+    apply Classical.byContradiction
+    intro hCc
+    obtain ⟨hNM, hMT, hCM⟩ := h_cmt_cfg _ _ _ a
+    obtain ⟨hcn, hen, -⟩ := h_cmt_acked _ _ _ hcmt
+    obtain ⟨L, hL⟩ := h_entry_elected _ _ _ he1
+    have hnT : st.entry T1 n t = true := h_LeaderCompleteness t n L T1 n t hcn hL
+      ((TotalOrder.le_total t T1).resolve_right ht) (fun h => ht (h ▸ TotalOrder.le_refl _))
+      (TotalOrder.le_refl _) hen
+    have hnM : TotalOrder.le n (st.cmtLen T1 N1 C1) := by
+      rcases TotalOrder.le_total n N1 with h | h
+      · exact TotalOrder.le_trans _ _ _ h hNM
+      · exact absurd (h_entry_sorted _ _ _ _ _ he1 hnT h) ht
+    have hcfgT : st.cfgAt T1 n = st.cfgAt t (st.leaderLen t) :=
+      (h_cfg_matching _ _ _ _ hnT (TotalOrder.le_refl _)).trans hcfgn
+    have h0 : ¬ C1 = th.c0 := fun h =>
+      hCc (h.trans ((h_cfg_c0 T1 _ n L hL hMT (hCM.trans h) hnM).symm.trans hcfgT))
+    have hbC := h_cfg_born T1 _ (by rw [hCM]; exact h0)
+    have hfr := h_cfg_from T1 _ L hL hMT (by rw [hCM]; exact h0)
+    rw [hCM] at hbC hfr
+    obtain ⟨hIM, hIe, hconst⟩ := hfr
+    rcases TotalOrder.le_total (st.bI C1) n with h | h
+    · exact hCc ((hconst n h hnM).symm.trans hcfgT)
+    have hbt : st.bT C1 = t := TotalOrder.le_antisymm _ _ (h_entry_term _ _ _ (hb hbC).2).1
+      (h_entry_sorted _ _ _ _ _ hnT hIe h)
+    obtain ⟨hcI, heI, -⟩ := h_born_at C1 hbC
+    rw [hbt] at hcI heI
+    have hIl := (h_entry_index _ _ _ heI).2
+    by_cases hc0 : st.cfgAt t (st.leaderLen t) = th.c0
+    · exact h0 (hcI.symm.trans (h_cfg_c0 t _ _ i hel (TotalOrder.le_refl _) hc0 hIl))
+    · have h1 := (h_cfg_from t n i hel (h_entry_index _ _ _ hen).2 (by rw [hcfgn]; exact hc0)).1
+      rw [hcfgn] at h1
+      exact hCc (hcI.symm.trans ((h_cfg_from t _ i hel (TotalOrder.le_refl _) hc0).2.2 _
+        (TotalOrder.le_trans _ _ _ h1 h) hIl))
+  refine ⟨T1, N1, C1, a, b, fun _ => ⟨fun _ _ h => ht (h ▸ TotalOrder.le_refl _), ?_⟩, ?_,
+    fun hb' => ?_⟩
+  · cases h : st.entry t N1 T1 with
+    | false => rfl
+    | true => exact absurd (h_entry_term _ _ _ h).1 ht
+  · rw [ite_eq_left ⟨rfl, rfl⟩, hC1]; exact Or.inr (Or.inl hadj)
+  · have h1 := hnc _ _ _ a
+    simp only [ite_eq_right h1]
+    exact ⟨TotalOrder.le_trans _ _ _ (hb (hb' h1)).1 hle, fun _ => (hb (hb' h1)).2⟩
+
+-- At `Commit`, an older commit has the witness it had. For the new one, of term `t` at `n`: say a
+-- log misses it and has no witness. Then it isn't near the leader's configuration (or the new
+-- commit is one), holds each older commit of a term up to `t`, as the leader's log does, and has
+-- no entry of a later term, whose leader would have `n` (`leader_had`). So each of the two logs
+-- holds the commit before the other's last change, and those changes, by their terms and
+-- indices, are the same, or one is of the other's configuration (`near`).
+prove_veil_invariant_goal Commit miss_near using wp by
+  rcases hinv with ⟨h_LeaderCompleteness, -, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, -, h_entry_sorted, -, h_entry_origin, h_entry_matching, -, -, -, -, -, -, -, -, -, h_acked_prefix, -, h_cmt_acked, h_cfg_zero, h_cfg_matching, h_cfg_born, h_born_at, h_born_between, h_cfg_c0, h_cfg_from, -, -, -, -, -, h_leader_had, -, -, -, -, -, -, -, h_miss_near⟩
+  intro hlead hent hq hack T K T0 N J E x hx hK hcom hJN hE hmiss
+  obtain ⟨hel, -, hlen⟩ := h_leader_log i hlead
+  rw [hlen] at hq ⊢
+  generalize st.currentTerm i = t at *
+  by_cases hnew : t = T0 ∧ n = N
+  case neg =>
+    obtain ⟨T1, N1, C1, h1, h2⟩ :=
+      h_miss_near T K T0 N J E x hx hK (hcom fun a b => hnew ⟨a, b⟩) hJN hE hmiss
+    exact ⟨T1, N1, C1, fun _ => h1, h2⟩
+  obtain ⟨rfl, rfl⟩ := hnew
+  apply Classical.byContradiction
+  intro hno
+  have hmn : TotalOrder.le n K → st.entry T n t = false := by
+    intro hnK
+    cases h : st.entry T n t with
+    | false => rfl
+    | true =>
+      have h1 := hmiss (TotalOrder.le_trans _ _ _ hJN hnK)
+      rw [h_entry_matching T n t J E h hJN, hE] at h1
+      exact h1
+  -- Each older commit, of a term up to `t`, is in both logs.
+  have hold : ∀ T1 N1 C1, st.cmtIn T1 N1 C1 = true → TotalOrder.le T1 t →
+      (TotalOrder.le N1 K ∧ st.entry T N1 T1 = true) ∧ st.entry t N1 T1 = true := by
+    intro T1 N1 C1 hc hle
+    obtain ⟨hc, he, -⟩ := h_cmt_acked T1 N1 C1 hc
+    constructor
+    · apply Classical.byContradiction
+      intro h
+      obtain ⟨T2, N2, C2, a, b, c⟩ := h_miss_near T K T1 N1 N1 T1 x hx hK hc
+        (TotalOrder.le_refl _) he (fun hNK => by
+          cases h' : st.entry T N1 T1 with
+          | false => rfl
+          | true => exact absurd ⟨hNK, h'⟩ h)
+      exact hno ⟨T2, N2, C2, fun _ => a, TotalOrder.le_trans _ _ _ b hle, c⟩
+    · by_cases h : T1 = t
+      · rw [h] at he ⊢; exact he
+      · exact h_LeaderCompleteness T1 N1 i t N1 T1 hc hel hle h (TotalOrder.le_refl _) he
+  have hfar : ¬ (st.cfgAt t (st.leaderLen t) = st.cfgAt T K ∨
+      th.adj (st.cfgAt t (st.leaderLen t)) (st.cfgAt T K) = true ∨
+      th.adj (st.cfgAt T K) (st.cfgAt t (st.leaderLen t)) = true) := fun h =>
+    hno ⟨t, n, _, fun h' => absurd rfl (h' rfl rfl), TotalOrder.le_refl _, hmn, h, fun hb => by
+      have h0 : ¬ st.cfgAt t (st.leaderLen t) = th.c0 := fun h0 => by
+        rw [h0, (h_cfg_zero t).2] at hb; cases hb
+      have he := (h_cfg_from t _ i hel (TotalOrder.le_refl _) h0).2.1
+      exact (hold _ _ _ (h_born_at _ hb).2.2.2.1 (h_entry_term _ _ _ he).1).1⟩
+  -- The new commit's entry isn't dead: a quorum acked it.
+  have hterm : ∀ I X, TotalOrder.le I K → st.entry T I X = true → TotalOrder.le X t := by
+    intro I X hIK hIX
+    apply Classical.byContradiction
+    intro hn
+    have hI := h_entry_origin T I X hIX
+    obtain ⟨L, hL⟩ := h_entry_elected X I X hI
+    have hnX : st.entry X n t = true := by
+      rcases h_leader_had L X t n hL ((TotalOrder.le_total t X).resolve_right hn)
+        (fun h => hn (h ▸ TotalOrder.le_refl _)) hent with h | ⟨Q, hQ, hS⟩ | ⟨hb, Q, hQ, hS⟩ | ⟨-, hS⟩
+      · exact h
+      · obtain ⟨S, h1, h2⟩ := has.1 q Q _ _ hq hQ (Or.inl rfl)
+        have h3 := (hS S h2).2
+        rw [hack S h1] at h3; cases h3
+      · obtain ⟨-, hbe, hadj, -⟩ := h_born_at _ hb
+        obtain ⟨S, h1, h2⟩ := has.1 q Q _ _ hq hQ (Or.inr (Or.inr hadj))
+        obtain ⟨-, h3, h4⟩ := hS S h2
+        rcases TotalOrder.le_total n (st.bI (st.cfgAt t (st.leaderLen t))) with h | h
+        · have h5 := h3 h
+          rw [hack S h1] at h5; cases h5
+        · have h5 := h4 h
+          rw [h_acked_prefix S t n _ (hack S h1) (h_entry_index _ _ _ hbe).1 h] at h5; cases h5
+      · obtain ⟨S, h1, -, h3⟩ := hS q hq
+        have h4 := h3 n hent
+        rw [hack S h1] at h4; cases h4
+    rcases TotalOrder.le_total n I with h | h
+    · have h1 := hmn (TotalOrder.le_trans _ _ _ h hIK)
+      rw [h_entry_matching T I X n t hIX h, hnX] at h1; cases h1
+    · exact hn (h_entry_sorted X I X n t hI hnX h)
+  -- Two logs, each with the commit before the other's last change: `F`'s is the earlier.
+  have near : ∀ P KP xP F Q KQ xQ G, st.elected xP P = true → TotalOrder.le KP (st.leaderLen P) →
+      st.cfgAt P KP = F → ¬ F = th.c0 → st.elected xQ Q = true →
+      TotalOrder.le KQ (st.leaderLen Q) → st.cfgAt Q KQ = G → ¬ G = th.c0 →
+      TotalOrder.le (st.wN G) KP → st.entry P (st.wN G) (st.bT G) = true →
+      st.entry Q (st.wN F) (st.bT F) = true → TotalOrder.le (st.wN F) (st.wN G) →
+      F = G ∨ th.adj F G = true ∨ th.adj G F = true := by
+    intro P KP xP F Q KQ xQ G hP hKP hF hF0 hQ hKQ hG hG0 hGK hPG hQF hle
+    have hbF := h_cfg_born P KP (by rw [hF]; exact hF0)
+    have hbG := h_cfg_born Q KQ (by rw [hG]; exact hG0)
+    have hfF := h_cfg_from P KP xP hP hKP (by rw [hF]; exact hF0)
+    have hfG := h_cfg_from Q KQ xQ hQ hKQ (by rw [hG]; exact hG0)
+    rw [hF] at hbF hfF
+    rw [hG] at hbG hfG
+    obtain ⟨-, hPF, hFrom⟩ := hfF
+    obtain ⟨-, hQG, -⟩ := hfG
+    obtain ⟨hcF, -, haF, -, -, -, -⟩ := h_born_at F hbF
+    obtain ⟨hcG, -, haG, -, hwG, hlG, hnG⟩ := h_born_at G hbG
+    rcases TotalOrder.le_total (st.bI F) (st.wN G) with h | h
+    · have h1 := hFrom _ h hGK
+      rw [h_cfg_matching P _ _ _ hPG (TotalOrder.le_refl _), hwG] at h1
+      rw [h1] at haG; exact Or.inr (Or.inl haG)
+    by_cases hT : st.bT F = st.bT G
+    · rcases TotalOrder.le_total (st.bI F) (st.bI G) with h' | h'
+      · by_cases hI : st.bI F = st.bI G
+        · rw [hT, hI, hcG] at hcF; exact Or.inl hcF.symm
+        · have h1 := h_born_between G _ hbG h h' hI
+          rw [← hT, hcF] at h1
+          rw [← h1] at haG; exact Or.inr (Or.inl haG)
+      · by_cases hI : st.bI G = st.bI F
+        · rw [hT, ← hI, hcG] at hcF; exact Or.inl hcF.symm
+        · have h1 := h_born_between F _ hbF (TotalOrder.le_trans _ _ _ hle hlG) h' hI
+          rw [hT, hcG] at h1
+          rw [← h1] at haF; exact Or.inr (Or.inr haF)
+    · exfalso
+      have h1 := h_entry_sorted P _ _ _ _ hPG hPF h
+      rcases TotalOrder.le_total (st.wN F) (st.bI G) with h' | h'
+      · exact hT (TotalOrder.le_antisymm _ _ (h_entry_sorted Q _ _ _ _ hQF hQG h') h1)
+      · exact hnG (TotalOrder.le_antisymm _ _ hlG (TotalOrder.le_trans _ _ _ h' hle))
+  have hlt := TotalOrder.le_refl (st.leaderLen t)
+  by_cases hC : st.cfgAt t (st.leaderLen t) = th.c0
+  · by_cases hD : st.cfgAt T K = th.c0
+    · exact hfar (Or.inl (hC.trans hD.symm))
+    obtain ⟨hDK, hDe, -⟩ := h_cfg_from T K x hx hK hD
+    obtain ⟨-, -, haD, hwD, hpD, -, -⟩ := h_born_at _ (h_cfg_born T K hD)
+    have h1 := (hold _ _ _ hwD (hterm _ _ hDK hDe)).2
+    have h2 := h_cfg_c0 t _ (st.wN (st.cfgAt T K)) i hel hlt hC (h_entry_index _ _ _ h1).2
+    rw [h_cfg_matching t _ _ _ h1 (TotalOrder.le_refl _), hpD] at h2
+    rw [h2, ← hC] at haD
+    exact hfar (Or.inr (Or.inl haD))
+  obtain ⟨-, hCe, -⟩ := h_cfg_from t _ i hel hlt hC
+  obtain ⟨-, -, haC, hwC, hpC, -, -⟩ := h_born_at _ (h_cfg_born t _ hC)
+  obtain ⟨⟨hCK, hCT⟩, -⟩ := hold _ _ _ hwC (h_entry_term _ _ _ hCe).1
+  by_cases hD : st.cfgAt T K = th.c0
+  · have h2 := h_cfg_c0 T K _ x hx hK hD hCK
+    rw [h_cfg_matching T _ _ _ hCT (TotalOrder.le_refl _), hpC] at h2
+    rw [h2, ← hD] at haC
+    exact hfar (Or.inr (Or.inr haC))
+  obtain ⟨hDK, hDe, -⟩ := h_cfg_from T K x hx hK hD
+  obtain ⟨-, -, -, hwD, -, -, -⟩ := h_born_at _ (h_cfg_born T K hD)
+  have hDt := (hold _ _ _ hwD (hterm _ _ hDK hDe)).2
+  rcases TotalOrder.le_total (st.wN (st.cfgAt t (st.leaderLen t))) (st.wN (st.cfgAt T K)) with h | h
+  · exact hfar (near t _ i _ T K x _ hel hlt rfl hC hx hK rfl hD (h_entry_index _ _ _ hDt).2 hDt hCT h)
+  · rcases near T K x _ t _ i _ hx hK rfl hD hel hlt rfl hC hCK hCT hDt h with h | h | h
+    · exact hfar (Or.inl h.symm)
+    · exact hfar (Or.inr (Or.inr h))
+    · exact hfar (Or.inr (Or.inl h))
+
+-- At `BecomeLeader`, the new leader's log is the first of the entries of its source term's, so
+-- what it misses has the witness it had there; or it is empty, as the start of any log is.
+prove_veil_invariant_goal BecomeLeader miss_near using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, h_entry_elected, h_entry_index, -, -, -, -, -, -, h_log_last, -, -, -, -, -, -, -, -, -, h_committed_in, h_cmt_acked, h_cfg_zero, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_miss_near⟩
+  intro hcand hq hvotes hcomp hnone _ _ _ T K T0 N J E x hx hK hcom hJN hE hmiss
+  have hT0 : ¬ st.currentTerm i = T0 := by
+    intro h
+    obtain ⟨C, hC⟩ := h_committed_in T0 N hcom
+    obtain ⟨L, hL⟩ := h_entry_elected _ _ _ (h_cmt_acked _ _ _ hC).2.1
+    rw [← h, hnone L] at hL; cases hL
+  rw [ite_eq_right hT0] at hE
+  by_cases hT : st.currentTerm i = T
+  case neg =>
+    simp only [ite_eq_right hT] at hK hmiss ⊢
+    obtain ⟨T1, N1, C1, a, b, m, hnear⟩ :=
+      h_miss_near T K T0 N J E x (hx fun _ => hT) hK hcom hJN hE fun h => by simpa using hmiss h
+    exact ⟨T1, N1, C1, a, b, fun h => by simp [m h], hnear⟩
+  simp only [ite_eq_left hT] at hK hmiss ⊢
+  by_cases h0 : st.len i = th.zeroI
+  · have hK0 : K = th.zeroI := TotalOrder.le_antisymm _ _ (h0 ▸ hK) (has.2.2.2 K)
+    obtain ⟨L, hL⟩ := h_entry_elected _ _ _ hE
+    have hpos : ∀ T1 I X, st.entry T1 I X = true → ¬ TotalOrder.le I th.zeroI := fun T1 I X h h' =>
+      (h_entry_index _ _ _ h).1 (TotalOrder.le_antisymm _ _ h' (has.2.2.2 I))
+    obtain ⟨T1, N1, C1, a, b, -, hnear, hb⟩ :=
+      h_miss_near T0 th.zeroI T0 N J E L hL (has.2.2.2 _) hcom hJN hE fun h => absurd h (hpos _ _ _ hE)
+    subst hK0
+    rw [(h_cfg_zero T0).1] at hnear
+    rw [(h_cfg_zero (st.src i)).1]
+    refine ⟨T1, N1, C1, a, b, fun h => absurd h (hpos _ _ _ (h_cmt_acked _ _ _ a).2.1), hnear, fun h => ?_⟩
+    exact absurd (hb h).1 (hpos _ _ _ (hb h).2)
+  have hl := h_log_last i h0
+  obtain ⟨L, hL⟩ := h_entry_elected _ _ _ hl
+  obtain ⟨T1, N1, C1, a, b, m, hnear, hb⟩ :=
+    h_miss_near (st.src i) K T0 N J E L hL (TotalOrder.le_trans _ _ _ hK (h_entry_index _ _ _ hl).2)
+      hcom hJN hE fun h => by
+        cases h' : st.entry (st.src i) J E with
+        | false => rfl
+        | true => exact absurd ⟨TotalOrder.le_trans _ _ _ h hK, h'⟩ (hmiss h)
+  refine ⟨T1, N1, C1, a, b, fun h h' => ?_, hnear, fun h =>
+    ⟨(hb h).1, TotalOrder.le_trans _ _ _ (hb h).1 hK, (hb h).2⟩⟩
+  rw [m h] at h'; cases h'.2
+
+-- `BecomeLeader`'s assert. A leader already of the term has each entry committed before
+-- (`LeaderCompleteness`), so its request had. The candidate: say its log misses one. Then it
+-- misses one committed near its own configuration (`miss_near`), so one of its voters acked that
+-- entry, and voted for a log without it, so it's dead (`vote_had`), as no committed entry is.
+prove_veil_invariant_goal BecomeLeader doesNotThrow using wp by
+  rcases hinv with ⟨h_LeaderCompleteness, -, -, -, -, -, -, -, -, h_cand_req, -, -, h_entry_elected, h_entry_index, h_entry_term, -, h_entry_sorted, -, -, -, h_log_last, -, -, -, -, -, -, -, -, h_acked_prefix, -, h_cmt_acked, h_cfg_zero, -, h_cfg_born, h_born_at, h_born_between, h_cfg_c0, h_cfg_from, h_cmt_cfg, h_has_commit, -, h_vote_had, -, -, -, -, -, h_leader_req, h_leader_own, -, -, h_miss_near⟩
+  intro hcand hq hvotes hbad
+  exfalso
+  -- A committed entry isn't dead: a quorum of its leader's configuration acked it, or of the one
+  -- before, and then the change is no earlier.
+  have live : ∀ T N C, st.cmtIn T N C = true →
+      ¬ ((∃ Q, th.qcfg Q (st.cfgAt T (st.leaderLen T)) = true ∧ ∀ S, th.member S Q = true →
+          ¬ TotalOrder.le (st.currentTerm S) T ∧ st.acked S T N = false) ∨
+        (st.born (st.cfgAt T (st.leaderLen T)) = true ∧
+          ∃ Q, th.qcfg Q (st.par (st.cfgAt T (st.leaderLen T))) = true ∧ ∀ S, th.member S Q = true →
+            ¬ TotalOrder.le (st.currentTerm S) T ∧
+            (TotalOrder.le N (st.bI (st.cfgAt T (st.leaderLen T))) → st.acked S T N = false) ∧
+            (TotalOrder.le (st.bI (st.cfgAt T (st.leaderLen T))) N →
+              st.acked S T (st.bI (st.cfgAt T (st.leaderLen T))) = false)) ∨
+        st.hasCommit T = false ∧ ∀ Q, th.qcfg Q (st.cfgAt T (st.leaderLen T)) = true →
+          ∃ S, th.member S Q = true ∧ ¬ TotalOrder.le (st.currentTerm S) T ∧
+            ∀ M, st.entry T M T = true → st.acked S T M = false) := by
+    intro T N C hc hdead
+    obtain ⟨hcom, hent, Q1, hQ1, hack⟩ := h_cmt_acked T N C hc
+    obtain ⟨hNM, hML, hCM⟩ := h_cmt_cfg T N C hc
+    obtain ⟨L, hL⟩ := h_entry_elected _ _ _ hent
+    have hrefl := TotalOrder.le_refl (st.leaderLen T)
+    have key : C = st.cfgAt T (st.leaderLen T) ∨
+        (TotalOrder.le N (st.bI (st.cfgAt T (st.leaderLen T))) ∧
+          th.adj (st.par (st.cfgAt T (st.leaderLen T))) (st.cfgAt T (st.leaderLen T)) = true ∧
+          ∃ Q, th.qcfg Q (st.par (st.cfgAt T (st.leaderLen T))) = true ∧
+            ∀ S, th.member S Q = true → st.acked S T N = true) := by
+      by_cases h0 : st.cfgAt T (st.leaderLen T) = th.c0
+      · exact Or.inl (hCM.symm.trans ((h_cfg_c0 T _ _ L hL hrefl h0 hML).trans h0.symm))
+      obtain ⟨hIL, hIe, hconst⟩ := h_cfg_from T _ L hL hrefl h0
+      rcases TotalOrder.le_total (st.bI (st.cfgAt T (st.leaderLen T))) (st.cmtLen T N C) with h | h
+      · exact Or.inl (hCM.symm.trans (hconst _ h hML))
+      have hNI := TotalOrder.le_trans _ _ _ hNM h
+      have hbT : st.bT (st.cfgAt T (st.leaderLen T)) = T := TotalOrder.le_antisymm _ _
+        (h_entry_term _ _ _ hIe).1 (h_entry_sorted _ _ _ _ _ hent hIe hNI)
+      have hb := h_cfg_born T _ h0
+      obtain ⟨-, -, hadj, hw, -, -, -⟩ := h_born_at _ hb
+      by_cases hMI : st.cmtLen T N C = st.bI (st.cfgAt T (st.leaderLen T))
+      · exact Or.inl (hCM.symm.trans (hconst _ (hMI ▸ TotalOrder.le_refl _) hML))
+      refine Or.inr ⟨hNI, hadj, ?_⟩
+      rcases TotalOrder.le_total (st.wN (st.cfgAt T (st.leaderLen T))) (st.cmtLen T N C) with h' | h'
+      · have h1 := h_born_between _ _ hb h' h hMI
+        rw [hbT, hCM] at h1
+        rw [← h1]
+        exact ⟨Q1, hQ1, hack⟩
+      · obtain ⟨-, -, Qw, hQw, hackw⟩ := h_cmt_acked _ _ _ hw
+        rw [hbT] at hackw
+        exact ⟨Qw, hQw, fun S hS => h_acked_prefix S T _ N (hackw S hS) (h_entry_index _ _ _ hent).1
+          (TotalOrder.le_trans _ _ _ hNM h')⟩
+    rcases hdead with ⟨Q, hQ, hS⟩ | ⟨hb, Q, hQ, hS⟩ | ⟨h, -⟩
+    · rcases key with h | ⟨-, hadj, Q', hQ', hack'⟩
+      · obtain ⟨S, h1, h2⟩ := has.1 Q1 Q _ _ hQ1 hQ (Or.inl h)
+        have h3 := (hS S h2).2
+        rw [hack S h1] at h3; cases h3
+      · obtain ⟨S, h1, h2⟩ := has.1 Q' Q _ _ hQ' hQ (Or.inr (Or.inl hadj))
+        have h3 := (hS S h2).2
+        rw [hack' S h1] at h3; cases h3
+    · rcases key with h | ⟨hNI, -, Q', hQ', hack'⟩
+      · obtain ⟨-, hbe, hadj, -⟩ := h_born_at _ hb
+        rw [h] at hQ1
+        obtain ⟨S, h1, h2⟩ := has.1 Q1 Q _ _ hQ1 hQ (Or.inr (Or.inr hadj))
+        obtain ⟨-, h3, h4⟩ := hS S h2
+        rcases TotalOrder.le_total N (st.bI (st.cfgAt T (st.leaderLen T))) with h' | h'
+        · have h5 := h3 h'
+          rw [hack S h1] at h5; cases h5
+        · have h5 := h4 h'
+          rw [h_acked_prefix S T N _ (hack S h1) (h_entry_index _ _ _ hbe).1 h'] at h5; cases h5
+      · obtain ⟨S, h1, h2⟩ := has.1 Q' Q _ _ hQ' hQ (Or.inl rfl)
+        have h3 := (hS S h2).2.1 hNI
+        rw [hack' S h1] at h3; cases h3
+    · rw [(h_has_commit T N).1 hcom] at h; cases h
+  rcases hbad with ⟨T0, N, hcom, hle, hne, J, hJN, E, hE, hmiss⟩ |
+    ⟨L, hel, T0, N, hcom, hle, hne, J, hJN, E, hE, hmiss⟩
+  case inr =>
+    have h1 := h_LeaderCompleteness T0 N L _ J E hcom hel hle hne hJN hE
+    by_cases h2 : TotalOrder.le J (st.reqLen L (st.currentTerm i))
+    · rw [(h_leader_req L _ J E hel h2).1, hmiss h2] at h1; cases h1
+    · have h3 := (h_entry_term _ _ _ hE).1
+      rw [h_leader_own L _ J E hel h1 h2] at h3
+      exact hne (TotalOrder.le_antisymm _ _ hle h3)
+  obtain ⟨-, hsrc, hlen, -⟩ := h_cand_req i hcand
+  rw [← hsrc, ← hlen] at hmiss
+  have wit : ∃ T1 N1 C1, st.cmtIn T1 N1 C1 = true ∧ TotalOrder.le T1 T0 ∧
+      (TotalOrder.le N1 (st.len i) → st.entry (st.src i) N1 T1 = false) ∧
+      (C1 = st.cfgAt (st.src i) (st.len i) ∨ th.adj C1 (st.cfgAt (st.src i) (st.len i)) = true ∨
+        th.adj (st.cfgAt (st.src i) (st.len i)) C1 = true) := by
+    by_cases h0 : st.len i = th.zeroI
+    · have hpos : ∀ T1 I X, st.entry T1 I X = true → ¬ TotalOrder.le I th.zeroI := fun T1 I X h h' =>
+        (h_entry_index _ _ _ h).1 (TotalOrder.le_antisymm _ _ h' (has.2.2.2 I))
+      obtain ⟨L, hL⟩ := h_entry_elected _ _ _ hE
+      obtain ⟨T1, N1, C1, a, b, -, hnear, -⟩ := h_miss_near T0 th.zeroI T0 N J E L hL (has.2.2.2 _)
+        hcom hJN hE fun h => absurd h (hpos _ _ _ hE)
+      rw [(h_cfg_zero T0).1] at hnear
+      rw [h0, (h_cfg_zero (st.src i)).1]
+      exact ⟨T1, N1, C1, a, b, fun h => absurd h (hpos _ _ _ (h_cmt_acked _ _ _ a).2.1), hnear⟩
+    · have hl := h_log_last i h0
+      obtain ⟨L, hL⟩ := h_entry_elected _ _ _ hl
+      obtain ⟨T1, N1, C1, a, b, m, hnear, -⟩ :=
+        h_miss_near (st.src i) _ T0 N J E L hL (h_entry_index _ _ _ hl).2 hcom hJN hE hmiss
+      exact ⟨T1, N1, C1, a, b, m, hnear⟩
+  obtain ⟨T1, N1, C1, a, b, m, hnear⟩ := wit
+  obtain ⟨-, hent, Q1, hQ1, hack⟩ := h_cmt_acked _ _ _ a
+  obtain ⟨S, h1, h2⟩ := has.1 Q1 q _ _ hQ1 hq hnear
+  have hlt := TotalOrder.le_trans _ _ _ b hle
+  rcases h_vote_had S i _ T1 N1 (hvotes S h2) (hack S h1) hent hlt
+    (fun h => hne (TotalOrder.le_antisymm _ _ hle (h ▸ b))) with h | h
+  · rw [← hsrc, ← hlen] at h
+    rw [m h.1] at h; cases h.2
+  · exact live T1 N1 C1 a h
 
 -- Not vacuous: an entry can be committed (by a leader its own quorum, if quorums may be one node).
 sat trace { }

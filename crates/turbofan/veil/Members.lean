@@ -422,10 +422,9 @@ invariant [prev_greatest] elected L T0 ∧ tot.le T0 T ∧ T0 ≠ T → hasPrev 
 
 #gen_spec
 
--- Parked (#46): `#check_invariants` (about 70 minutes, not run in the build) proves every check
--- but the ones cvc5 leaves unknown within the timeout with every invariant in hand. Given only
--- the invariants an argument needs, and split into cases in Lean, those go through: the proofs
--- below. What is left is `MembersComplete.lean`'s lemma.
+-- `#check_invariants` (about 70 minutes, not run in the build) proves every check but the ones
+-- cvc5 leaves unknown within the timeout with every invariant in hand. Given only the invariants
+-- an argument needs, and split into cases in Lean, those go through: the proofs below.
 prove_veil_invariant_goal ChangeMembers leader_had using wp by
   rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, h_entry_fun, -, -, -, h_entry_matching, -, -, -, -, -, -, h_acked_index, h_acked_elected, h_leader_acked, h_acked_prefix, -, h_cmt_acked, -, h_cfg_matching, -, h_born_at, -, -, h_cfg_from, h_has_commit, h_cmt_cfg, h_acked_held, h_vote_had, h_stale_fenced, h_leader_had, -, -, -, -, -, -, -⟩
   veil_intro_ho
