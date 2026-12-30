@@ -861,6 +861,10 @@ impl Disk {
         // Over the filler after the records, if any.
         bytes.resize(bytes.len().max(end + torn.len()), 0);
         bytes[end..end + torn.len()].copy_from_slice(&torn);
+        // The filler where the bytes cut off would be may match them by chance: then it's whole.
+        if matches!(Record::decode(&bytes[end..]), Ok(Some(_))) {
+            self.log.push(encode(records[whole]));
+        }
         std::fs::write(&path, bytes).unwrap();
         later
     }
