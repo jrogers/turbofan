@@ -268,7 +268,7 @@ theorem counted_spec {F : Type} (inst : core.ops.function.FnOnce F U64 (Option U
     refine ⟨?_, le_refl _, fun h => absurd rfl h⟩
     rw [if_neg (by scalar_tac)]
 
-/-- What `Won` (`won_spec`) means for `veil/Logs.lean`: with `doubted` among `votes`, winning takes
+/-- What `Won` (`won_spec`) means for `veil/Logs.lean` and `Members.lean`: with `doubted` among `votes`, winning takes
 a majority of votes not in doubt (`BecomeLeader`'s quorum). -/
 theorem won_doubt_rule {α : Type} [DecidableEq α] (voters votes doubted : Finset α)
     (hd : doubted ⊆ votes) (h : votes.card ≥ voters.card / 2 + 1 + doubted.card) :

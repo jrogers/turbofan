@@ -3,8 +3,15 @@ module
 public import Veil
 
 /-!
-`Logs.lean` without torn crashes, with changes of members (#46): election safety and leader
-completeness through single-server changes, for any number of servers.
+`Logs.lean` with changes of members (#46, #59): election safety and leader completeness through
+single-server changes, torn crashes and the doubt rule together, for any number of servers.
+
+Doubt is as in `Logs.lean`: a torn crash cuts the log to any length, even the last copy of a
+committed entry, and marks the node's votes until it takes an entry of a later term. An election
+takes a quorum, of the candidate's configuration, of votes not in doubt (`Won`, by
+`aeneas/Turbofan/Proofs.lean`'s `won_doubt_rule`). So each argument from a vote holds as it does
+without torn crashes, and only what a node has acked (`acked_held`) needs to except a doubter.
+Every voter's votes instead, some in doubt, wouldn't do: `tla/MCDoubtMembersTrace.tla`.
 
 A configuration matters here only through its quorums: majorities of its voters. Learners'
 votes and acks never count, so they need no modelling; that one may stand is allowed (more than
@@ -100,6 +107,10 @@ function nextW (T : term) : server
 relation hasPrev (T : term)
 function prevL (T : term) : term
 function prevW (T : term) : server
+-- Doubt: the log lost a torn tail, in a crash in `doubtSince`; and a vote that said so.
+relation doubt (S : server)
+function doubtSince (S : server) : term
+relation doubtVote (S : server) (C : server) (T : term)
 
 #gen_state
 
@@ -167,6 +178,9 @@ after_init {
   nextL T := zeroT
   hasPrev T := false
   prevL T := zeroT
+  doubt S := false
+  doubtSince S := zeroT
+  doubtVote S C T := false
 }
 
 -- StartElection(i): a later term, its own vote in it, and its log in its RequestVote.
@@ -176,6 +190,7 @@ action StartElection (i : server) (t : term) {
   currentTerm i := t
   voted i t i := true
   voteMsg i i t := true
+  doubtVote i i t := doubt i
   isCand i := true
   isLeader i := false
   reqSrc i t := src i
@@ -191,10 +206,29 @@ action TakeTerm (i : server) (t : term) {
   isLeader i := false
 }
 
--- A crash that keeps the log, check-quorum, or any other reason to stop leading or standing.
+-- Check-quorum, or any other reason to stop leading or standing.
 action StepDown (i : server) {
   isCand i := false
   isLeader i := false
+}
+
+-- Crash(i): the log kept; still in doubt if it was, since now (`doubtSince` says nothing if not).
+action Crash (i : server) {
+  isCand i := false
+  isLeader i := false
+  doubtSince i := currentTerm i
+}
+
+-- TornCrash(i): the log cut to `k`.
+action TornCrash (i : server) (k : index) {
+  require itot.le k (len i) ∧ k ≠ len i
+  let e :| (k = zeroI ∧ e = zeroT) ∨ (k ≠ zeroI ∧ entry (src i) k e)
+  len i := k
+  lastTerm i := e
+  isCand i := false
+  isLeader i := false
+  doubt i := true
+  doubtSince i := currentTerm i
 }
 
 -- HandleRequestVote(i, m, rest), when it grants: to a candidate whose log is up to date.
@@ -210,6 +244,7 @@ action GrantVote (i : server) (c : server) (t : term) {
   currentTerm i := t
   voted i t c := true
   voteMsg i c t := true
+  doubtVote i c t := doubt i
 }
 
 -- BecomeLeader(i), with a quorum's votes; its log becomes the log of its term's leader.
@@ -217,6 +252,7 @@ action BecomeLeader (i : server) (q : quorum) {
   require isCand i
   require qcfg q (cfgAt (src i) (len i))
   require ∀ S, member S q → voteMsg S i (currentTerm i)
+  require ∀ S, member S q → ¬ doubtVote S i (currentTerm i)
   let t := currentTerm i
   -- Asserted in the order they're proved, each from those before: this log, and any of a leader
   -- of this term, has each entry committed in an earlier one (leader completeness, of the state
@@ -270,6 +306,7 @@ action ClientRequest (i : server) (j : index) {
   len i := j
   lastTerm i := t
   acked i t j := true
+  doubt i := decide $ doubt i ∧ ¬ (tot.le (doubtSince i) t ∧ doubtSince i ≠ t)
 }
 
 -- ChangeMembers(i): a `Members` entry, a change from what it has, in effect as appended.
@@ -299,6 +336,7 @@ action ChangeMembers (i : server) (j : index) (c : config) {
   len i := j
   lastTerm i := t
   acked i t j := true
+  doubt i := decide $ doubt i ∧ ¬ (tot.le (doubtSince i) t ∧ doubtSince i ≠ t)
 }
 
 -- HandleAppendEntries(i, m, rest) when it accepts, from the leader of `t`, up to `m`.
@@ -311,6 +349,7 @@ action Accept (i : server) (t : term) (m : index) {
     src i := t
     len i := m
     lastTerm i := e
+    doubt i := decide $ doubt i ∧ ¬ (tot.le (doubtSince i) e ∧ doubtSince i ≠ e)
   currentTerm i := t
   isCand i := false
   isLeader i := false
@@ -403,9 +442,10 @@ invariant [cmt_cfg] cmtIn T N C →
 
 -- Why: an entry acked in its term is still held, unless it can never be committed; so is it in
 -- the log of a candidate that node then voted for, and in the log of each later leader.
-invariant [acked_held] acked S T I ∧ entry T I T → holds S I T ∨ dead T I
+invariant [acked_held] acked S T I ∧ entry T I T →
+  holds S I T ∨ dead T I ∨ (doubt S ∧ tot.le T (doubtSince S))
 invariant [vote_had] voteMsg S C T2 ∧ acked S T I ∧ entry T I T ∧ tot.le T T2 ∧ T ≠ T2 →
-  reqHas C T2 I T ∨ dead T I
+  reqHas C T2 I T ∨ dead T I ∨ doubtVote S C T2
 invariant [stale_fenced] elected L T ∧ elected L2 T2 ∧ tot.le T T2 ∧ T ≠ T2 → fenced T
 invariant [leader_had] elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧ entry T I T → entry T2 I T ∨ dead T I
 
@@ -432,6 +472,7 @@ invariant [miss_near] (∃ L, elected L T) ∧ itot.le K (leaderLen T) ∧ commi
   ∃ T1 N1 C1, cmtIn T1 N1 C1 ∧ tot.le T1 T0 ∧ ¬ (itot.le N1 K ∧ entry T N1 T1) ∧
     (C1 = cfgAt T K ∨ adj C1 (cfgAt T K) ∨ adj (cfgAt T K) C1) ∧
     (born C1 → itot.le (wN C1) K ∧ entry T (wN C1) (bT C1))
+invariant [doubt_vote] doubtVote S C T → voteMsg S C T
 
 -- `#gen_spec` tries `BecomeLeader`'s asserts by itself, in vain (they're proved below), and the
 -- build waits for it to give up.
@@ -443,10 +484,19 @@ set_option veil.smt.timeout 1200
 -- within the timeout with every invariant in hand. Given only the invariants an argument needs,
 -- and split into cases in Lean, those go through: the proofs below.
 prove_veil_invariant_goal ChangeMembers leader_had using wp by
-  rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, h_entry_fun, -, -, -, h_entry_matching, -, -, -, -, -, -, h_acked_index, h_acked_elected, h_leader_acked, h_acked_prefix, -, h_cmt_acked, -, h_cfg_matching, -, h_born_at, -, -, h_cfg_from, h_has_commit, h_cmt_cfg, h_acked_held, h_vote_had, h_stale_fenced, h_leader_had, -, -, -, -, -, -, -, -⟩
-  veil_intro_ho
-  veil_fol !
-  veil_smt
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_stale_fenced, h_leader_had, -, -, -, -, -, -, -, -, -⟩
+  intro hlead hle hne hK hadj hfresh n hcmt hcfgn ha1 ha2 L T2 T I hel hle2 hne2 hent
+  by_cases hT : st.currentTerm i = T
+  · subst hT
+    by_cases hI : j = I
+    · subst hI
+      clear ha2 h_leader_had
+      smt_leaf
+    · clear ha1 h_stale_fenced
+      smt_leaf
+  · have hc : ¬ c = st.cfgAt T (st.leaderLen T) := fun h => hfresh T _ h.symm
+    simp [hT, hc] at hent ⊢
+    simpa using h_leader_had L T2 T I hel hle2 hne2 hent
 
 -- At `ChangeMembers`, of another term nothing in `dead` changes (the configuration is new); of
 -- its own, the new entry is acked only by the leader, which voted in no later term, and an entry
@@ -470,13 +520,14 @@ prove_veil_invariant_goal ChangeMembers vote_had using wp by
         exact hne (TotalOrder.le_antisymm _ _ hle h2)
     · have hack' := hack (fun _ => hIj)
       have hent' := hent hIj
-      rcases h_vote_had S C T2 (st.currentTerm i) I hv hack' hent' hle2 hne2 with hreq | hdead
+      rcases h_vote_had S C T2 (st.currentTerm i) I hv hack' hent' hle2 hne2 with hreq | hdead | hdv
       · exact Or.inl ⟨hreq.1, fun _ => hreq.2⟩
       · obtain ⟨Q, hQ, hS⟩ := ha2 I hent' hdead
         have hIle : TotalOrder.le I (st.len i) := hll ▸ (h_entry_index _ _ _ hent').2
-        refine Or.inr (Or.inr (Or.inl ⟨Q, hQ, fun S' hS' =>
-          ⟨(hS S' hS').1, fun _ => ⟨fun _ => hIj, (hS S' hS').2⟩, fun hjI => ?_⟩⟩))
+        refine Or.inr (Or.inl (Or.inr (Or.inl ⟨Q, hQ, fun S' hS' =>
+          ⟨(hS S' hS').1, fun _ => ⟨fun _ => hIj, (hS S' hS').2⟩, fun hjI => ?_⟩⟩)))
         exact absurd (TotalOrder.le_antisymm _ _ hle (TotalOrder.le_trans _ _ _ hjI hIle)) hne
+      · exact Or.inr (Or.inr hdv)
   · have hc : ¬ c = st.cfgAt T (st.leaderLen T) := fun h => hfresh T _ h.symm
     simp [hT, hc] at hack hent ⊢
     simpa using h_vote_had S C T2 T I hv hack hent hle2 hne2
@@ -485,7 +536,7 @@ prove_veil_invariant_goal ChangeMembers vote_had using wp by
 -- entry its log lacks is dead, its voters the quorum (the lemma); otherwise nothing changes.
 prove_veil_invariant_goal BecomeLeader leader_had using wp by
   rcases hinv with ⟨-, -, -, -, -, h_msg_term, -, -, -, -, -, -, h_entry_elected, h_entry_index, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_leader_had, -, -, -, -, -, -, -, -⟩
-  intro hcand hq hvotes hcompL hnone ha1 ha2 ha3 L T2 T I hel hle2 hne2 hent
+  intro hcand hq hvotes hund hcompL hnone ha1 ha2 ha3 L T2 T I hel hle2 hne2 hent
   have hcomp := fun T0 N J E => hcompL i T0 N J E (Or.inl rfl)
   by_cases hT : st.currentTerm i = T
   · exfalso
@@ -516,7 +567,7 @@ prove_veil_invariant_goal BecomeLeader leader_had using wp by
 -- acked; of an earlier term, its voters the quorum; otherwise nothing changes.
 prove_veil_invariant_goal BecomeLeader stale_fenced using wp by
   rcases hinv with ⟨-, -, -, -, -, h_msg_term, -, -, -, -, -, -, h_entry_elected, -, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, -, -, -, -, h_committed_in, h_cmt_acked, -, -, -, -, -, -, -, h_has_commit, -, -, -, h_stale_fenced, -, -, -, -, -, -, -, -, -⟩
-  intro hcand hq hvotes hcompL hnone ha1 ha2 ha3 L T L2 T2 hel hel2 hle2 hne2
+  intro hcand hq hvotes hund hcompL hnone ha1 ha2 ha3 L T L2 T2 hel hel2 hle2 hne2
   have hcomp := fun T0 N J E => hcompL i T0 N J E (Or.inl rfl)
   by_cases hT : st.currentTerm i = T
   · subst hT
@@ -559,7 +610,7 @@ prove_veil_invariant_goal Accept acked_held using wp by
     · smt_leaf
 
 prove_veil_invariant_goal ChangeMembers acked_held using wp by
-  rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, h_acked_index, -, -, -, -, -, -, h_cfg_matching, -, -, -, -, -, -, -, h_acked_held, -, -, -, -, -, -, -, -, -, -, -⟩
+  rcases hinv with ⟨-, h_ElectionSafety, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, h_acked_index, -, -, -, -, -, -, h_cfg_matching, -, -, -, -, -, -, -, h_acked_held, -, -, h_leader_had, -, -, -, -, -, -, -, -, -⟩
   intro hlead hle hne hK hadj hfresh n hcmt hcfgn ha1 ha2
   intro S T I hack hent
   by_cases hT : st.currentTerm i = T
@@ -606,7 +657,7 @@ prove_veil_invariant_goal ClientRequest leader_had using wp by
 -- A client's entry is past the end of its leader's log, which every commit is within. cvc5 proves
 -- it from these invariants, but not, in time, with all of them in hand.
 prove_veil_invariant_goal ClientRequest miss_near using wp by
-  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_committed_in, -, -, -, -, -, -, -, -, -, h_cmt_cfg, -, -, -, -, -, -, -, -, -, -, -, h_miss_near⟩
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_committed_in, -, -, -, -, -, -, -, -, -, h_cmt_cfg, -, -, -, -, -, -, -, -, -, -, -, h_miss_near, -⟩
   veil_intro_ho
   veil_fol !
   veil_smt
@@ -617,7 +668,7 @@ prove_veil_invariant_goal ClientRequest miss_near using wp by
 -- `c` changes; `C1` is that one, as otherwise `C1`'s change came after `n`, yet by a leader this
 -- log has a commit of, so by this one, which has made none since.
 prove_veil_invariant_goal ChangeMembers miss_near using wp by
-  rcases hinv with ⟨h_LeaderCompleteness, -, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, -, h_entry_sorted, -, -, -, -, -, -, -, -, -, -, -, -, -, h_committed_in, h_cmt_acked, -, h_cfg_matching, h_cfg_born, h_born_at, -, h_cfg_c0, h_cfg_from, -, h_cmt_cfg, -, -, -, -, -, -, -, -, -, -, -, h_miss_near⟩
+  rcases hinv with ⟨h_LeaderCompleteness, -, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, -, h_entry_sorted, -, -, -, -, -, -, -, -, -, -, -, -, -, h_committed_in, h_cmt_acked, -, h_cfg_matching, h_cfg_born, h_born_at, -, h_cfg_c0, h_cfg_from, -, h_cmt_cfg, -, -, -, -, -, -, -, -, -, -, -, h_miss_near, -⟩
   intro hlead hle hne hnext hadj hfresh n hcmt hcfgn _ _ T K T0 N J E x hx hK hcom hJN hE hmiss
   obtain ⟨hel, -, hlen⟩ := h_leader_log i hlead
   simp only [hlen] at hle hne hnext hadj hcmt hcfgn
@@ -715,7 +766,7 @@ prove_veil_invariant_goal ChangeMembers miss_near using wp by
 -- holds the commit before the other's last change, and those changes, by their terms and
 -- indices, are the same, or one is of the other's configuration (`near`).
 prove_veil_invariant_goal Commit miss_near using wp by
-  rcases hinv with ⟨h_LeaderCompleteness, -, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, -, h_entry_sorted, -, h_entry_origin, h_entry_matching, -, -, -, -, -, -, -, -, -, h_acked_prefix, -, h_cmt_acked, h_cfg_zero, h_cfg_matching, h_cfg_born, h_born_at, h_born_between, h_cfg_c0, h_cfg_from, -, -, -, -, -, h_leader_had, -, -, -, -, -, -, -, h_miss_near⟩
+  rcases hinv with ⟨h_LeaderCompleteness, -, -, -, -, -, -, -, -, -, -, h_leader_log, h_entry_elected, h_entry_index, h_entry_term, -, h_entry_sorted, -, h_entry_origin, h_entry_matching, -, -, -, -, -, -, -, -, -, h_acked_prefix, -, h_cmt_acked, h_cfg_zero, h_cfg_matching, h_cfg_born, h_born_at, h_born_between, h_cfg_c0, h_cfg_from, -, -, -, -, -, h_leader_had, -, -, -, -, -, -, -, h_miss_near, -⟩
   intro hlead hent hq hack T K T0 N J E x hx hK hcom hJN hE hmiss
   obtain ⟨hel, -, hlen⟩ := h_leader_log i hlead
   rw [hlen] at hq ⊢
@@ -861,8 +912,8 @@ prove_veil_invariant_goal Commit miss_near using wp by
 -- At `BecomeLeader`, the new leader's log is the first of the entries of its source term's, so
 -- what it misses has the witness it had there; or it is empty, as the start of any log is.
 prove_veil_invariant_goal BecomeLeader miss_near using wp by
-  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, h_entry_elected, h_entry_index, -, -, -, -, -, -, h_log_last, -, -, -, -, -, -, -, -, -, h_committed_in, h_cmt_acked, h_cfg_zero, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_miss_near⟩
-  intro hcand hq hvotes hcomp hnone _ _ _ T K T0 N J E x hx hK hcom hJN hE hmiss
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, h_entry_elected, h_entry_index, -, -, -, -, -, -, h_log_last, -, -, -, -, -, -, -, -, -, h_committed_in, h_cmt_acked, h_cfg_zero, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_miss_near, -⟩
+  intro hcand hq hvotes hund hcomp hnone _ _ _ T K T0 N J E x hx hK hcom hJN hE hmiss
   have hT0 : ¬ st.currentTerm i = T0 := by
     intro h
     obtain ⟨C, hC⟩ := h_committed_in T0 N hcom
@@ -948,18 +999,19 @@ prove_veil_invariant_goal ClientRequest vote_had using wp by
   have hpast : ∀ S' N, ¬ TotalOrder.le (st.currentTerm S') T → i = S' → st.currentTerm i = T → ¬ j = N :=
     fun S' N h h1 h2 => absurd (h1 ▸ h2 ▸ TotalOrder.le_refl _) h
   rw [hcfg]
-  rcases h_vote_had S C T2 T I hv ha he hT hTT with ⟨h1, h2⟩ | ⟨Q, hQ, h⟩ | ⟨hb, Q, hQ, h⟩ | ⟨hc, h⟩
+  rcases h_vote_had S C T2 T I hv ha he hT hTT with ⟨h1, h2⟩ | (⟨Q, hQ, h⟩ | ⟨hb, Q, hQ, h⟩ | ⟨hc, h⟩) | h
   · exact Or.inl ⟨h1, fun _ => h2⟩
-  · exact Or.inr (Or.inl ⟨Q, hQ, fun S' m => ⟨(h S' m).1, hpast S' I (h S' m).1, (h S' m).2⟩⟩)
-  · exact Or.inr (Or.inr (Or.inl ⟨hb, Q, hQ, fun S' m => ⟨(h S' m).1,
+  · exact Or.inr (Or.inl (Or.inl ⟨Q, hQ, fun S' m => ⟨(h S' m).1, hpast S' I (h S' m).1, (h S' m).2⟩⟩))
+  · exact Or.inr (Or.inl (Or.inr (Or.inl ⟨hb, Q, hQ, fun S' m => ⟨(h S' m).1,
       fun g => ⟨hpast S' _ (h S' m).1, (h S' m).2.1 g⟩,
-      fun g => ⟨hpast S' _ (h S' m).1, (h S' m).2.2 g⟩⟩⟩))
-  · refine Or.inr (Or.inr (Or.inr ⟨hc, fun Q hQ => ?_⟩))
+      fun g => ⟨hpast S' _ (h S' m).1, (h S' m).2.2 g⟩⟩⟩)))
+  · refine Or.inr (Or.inl (Or.inr (Or.inr ⟨hc, fun Q hQ => ?_⟩)))
     obtain ⟨S', m, hp, ha'⟩ := h Q hQ
     refine ⟨S', m, hp, fun N hN => ⟨hpast S' N hp, ?_⟩⟩
     by_cases hx : st.acked S' T N = true
     · exact absurd (ha' N (hN fun h1 h2 _ => hj N h1 (h_acked_index _ _ _ hx).2.1 h2)) (by simp [hx])
     · simpa using hx
+  · exact Or.inr (Or.inr h)
 
 -- `BecomeLeader`'s assert. A leader already of the term has each entry committed before
 -- (`LeaderCompleteness`), so its request had. The candidate: say its log misses one. Then it
@@ -971,8 +1023,11 @@ prove_veil_invariant_goal ClientRequest vote_had using wp by
 -- its log at its request's length. The second, by contradiction: the last leader before this
 -- term has the entry, and each entry committed before; no voter acked it, so it is dead.
 prove_veil_invariant_goal BecomeLeader doesNotThrow using wp by
-  rcases hinv with ⟨h_LeaderCompleteness, -, h_vote_once, h_msg_voted, -, h_msg_term, h_elected_by_quorum, h_elected_stood, -, h_cand_req, h_cand_not_elected, -, h_entry_elected, h_entry_index, h_entry_term, h_entry_fun, h_entry_sorted, h_entry_full, h_entry_origin, h_entry_matching, h_log_last, h_log_empty, h_log_src, h_req_last, h_req_empty, h_req_before, h_acked_index, -, -, h_acked_prefix, h_committed_in, h_cmt_acked, h_cfg_zero, h_cfg_matching, h_cfg_born, h_born_at, h_born_between, h_cfg_c0, h_cfg_from, h_has_commit, h_cmt_cfg, -, h_vote_had, h_stale_fenced, h_leader_had, h_next_elected, h_next_least, h_req_src, h_leader_req, h_leader_own, h_prev_elected, h_prev_greatest, h_miss_near⟩
-  intro hcand hq hvotes
+  rcases hinv with ⟨h_LeaderCompleteness, -, h_vote_once, h_msg_voted, -, h_msg_term, h_elected_by_quorum, h_elected_stood, -, h_cand_req, h_cand_not_elected, -, h_entry_elected, h_entry_index, h_entry_term, h_entry_fun, h_entry_sorted, h_entry_full, h_entry_origin, h_entry_matching, h_log_last, h_log_empty, h_log_src, h_req_last, h_req_empty, h_req_before, h_acked_index, -, -, h_acked_prefix, h_committed_in, h_cmt_acked, h_cfg_zero, h_cfg_matching, h_cfg_born, h_born_at, h_born_between, h_cfg_c0, h_cfg_from, h_has_commit, h_cmt_cfg, -, h_vote_had, h_stale_fenced, h_leader_had, h_next_elected, h_next_least, h_req_src, h_leader_req, h_leader_own, h_prev_elected, h_prev_greatest, h_miss_near, -⟩
+  intro hcand hq hvotes hund
+  -- No voter was in doubt.
+  replace h_vote_had := fun S C T2 T I hv ha he hl hn (hd : st.doubtVote S C T2 = false) =>
+    (h_vote_had S C T2 T I hv ha he hl hn).imp_right fun h => h.resolve_right (by simp [hd])
   -- A committed entry isn't dead: a quorum of its leader's configuration acked it, or of the one
   -- before, and then the change is no earlier.
   have live : ∀ T N C, st.cmtIn T N C = true →
@@ -1085,7 +1140,7 @@ prove_veil_invariant_goal BecomeLeader doesNotThrow using wp by
     obtain ⟨S, h1, h2⟩ := has.1 Q1 q _ _ hQ1 hq hnear
     have hlt := TotalOrder.le_trans _ _ _ b hle
     rcases h_vote_had S L _ T1 N1 (hvotes S h2) (hack S h1) hent hlt
-      (fun h => hne (TotalOrder.le_antisymm _ _ hle (h ▸ b))) with h | h
+      (fun h => hne (TotalOrder.le_antisymm _ _ hle (h ▸ b))) (hund S h2) with h | h
     · rw [← hsrc, ← hlen] at h
       rw [m h.1] at h; cases h.2
     · exact live T1 N1 C1 a h
@@ -1305,7 +1360,7 @@ prove_veil_invariant_goal BecomeLeader doesNotThrow using wp by
       cases ha : st.acked S T I with
       | false => rfl
       | true =>
-        have h := h_vote_had S i _ T I (hvotes S hS) ha hent hle hne
+        have h := h_vote_had S i _ T I (hvotes S hS) ha hent hle hne (hund S hS)
         rw [← hs, ← hl, hF] at h
         exact (h.elim hmiss hnd).elim
     have qa : ∀ S N, th.member S q = true → st.entry T N T = true → st.acked S T N = true →
@@ -1320,7 +1375,7 @@ prove_veil_invariant_goal BecomeLeader doesNotThrow using wp by
         cases h' : st.acked S' T I with
         | false => rfl
         | true => rw [h_acked_prefix S' T I J h' hJ hJI] at h; cases h
-      have h := h_vote_had S i _ T N (hvotes S hS) ha he hle hne
+      have h := h_vote_had S i _ T N (hvotes S hS) ha he hle hne (hund S hS)
       rw [← hs, ← hl, hF] at h
       have hN0 := (h_entry_index _ _ _ he).1
       rcases h with h | ⟨Q, hQ, h⟩ | ⟨hb, Q, hQ, h⟩ | h
@@ -1552,6 +1607,110 @@ prove_veil_invariant_goal BecomeLeader doesNotThrow using wp by
     veil_fol !
     veil_smt
 
+-- What cvc5 proves given only what each needs. A term raised, a vote or a crash that keeps the log
+-- leaves each node what it had; and an ack is of no later term than its node's, so than its doubt.
+prove_veil_invariant_goal Crash acked_held using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_held, -, -, -, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal StartElection acked_held using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_held, -, -, -, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal TakeTerm acked_held using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_held, -, -, -, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal GrantVote acked_held using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_held, -, -, -, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal StartElection vote_had using wp by
+  rcases hinv with ⟨-, -, -, -, h_msg_requested, h_msg_term, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_held, h_vote_had, -, -, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal StartElection leader_had using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_leader_had, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal TakeTerm leader_had using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_leader_had, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal GrantVote miss_near using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_miss_near, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal Accept vote_had using wp by
+  rcases hinv with ⟨-, -, -, -, -, h_msg_term, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_vote_had, -, -, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal Accept leader_had using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_leader_had, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal Accept stale_fenced using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_stale_fenced, -, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal Accept miss_near using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_miss_near, -⟩
+  smt_leaf
+
+-- At `BecomeLeader`, its term had no entries, so nothing of it was acked and no log was from it.
+prove_veil_invariant_goal BecomeLeader acked_held using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, h_entry_elected, h_entry_index, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_held, -, -, -, -, -, -, -, -, -, -, -, -⟩
+  intro hcand hq hvotes hund hcompL hnone ha1 ha2 ha3
+  clear hcompL ha1 ha2 ha3 hvotes hund hq
+  smt_leaf
+
+prove_veil_invariant_goal BecomeLeader vote_had using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, -, h_entry_elected, h_entry_index, h_entry_term, -, -, -, -, -, -, -, h_log_src, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_vote_had, -, -, -, -, -, -, -, -, -, -, -⟩
+  intro hcand hq hvotes hund hcompL hnone ha1 ha2 ha3
+  clear hcompL ha1 ha2 ha3 hvotes hund hq
+  smt_leaf
+
+-- At `ClientRequest`, which may end the leader's doubt, it holds what it acked in earlier terms as
+-- its log, a later leader's, does (`leader_had`).
+prove_veil_invariant_goal ClientRequest acked_held using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_held, -, -, h_leader_had, -, -, -, -, -, -, -, -, -⟩
+  intro hl hle hne hmin S T I hack hent
+  by_cases hS : i = S
+  · subst hS
+    clear h_acked_held
+    by_cases hT : st.currentTerm i = T
+    · subst hT
+      clear h_leader_had
+      smt_leaf
+    · smt_leaf
+  · clear h_leader_had
+    smt_leaf
+
+prove_veil_invariant_goal ClientRequest stale_fenced using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_stale_fenced, -, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal Commit acked_held using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, h_leader_log, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_held, -, -, -, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal Commit vote_had using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, h_leader_log, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_vote_had, -, -, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal Commit stale_fenced using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, h_leader_log, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_stale_fenced, -, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+-- At `Commit`, the quorum's acks: an entry they acked isn't dead, so each later leader had it.
+prove_veil_invariant_goal Commit LeaderCompleteness using wp by
+  rcases hinv with ⟨h_LeaderCompleteness, -, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, h_entry_matching, -, -, -, -, -, -, -, -, -, h_acked_prefix, -, -, -, -, -, h_born_at, -, -, -, -, -, -, -, -, h_leader_had, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
+prove_veil_invariant_goal ChangeMembers doesNotThrow using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, -, -, -, -, -, -, -, h_acked_index, -, -, h_acked_prefix, -, h_cmt_acked, h_cfg_zero, -, h_cfg_born, h_born_at, -, -, h_cfg_from, h_has_commit, h_cmt_cfg, -, -, -, -, -, -, -, -, -, -, -, -, -⟩
+  smt_leaf
+
 -- Not vacuous: an entry can be committed (by a leader its own quorum, if quorums may be one node).
 sat trace { }
 sat trace {
@@ -1581,6 +1740,18 @@ sat trace {
   StartElection
   BecomeLeader
   assert (∃ t n l, cfgAt t n ≠ c0 ∧ elected l t ∧ ∃ t2 l2, elected l2 t2 ∧ t2 ≠ t)
+}
+
+-- And, with a follower in doubt since a torn crash, a leader elected after the first.
+sat trace {
+  StartElection
+  BecomeLeader
+  ClientRequest
+  Accept
+  TornCrash
+  StartElection
+  BecomeLeader
+  assert (∃ s l t l2 t2, doubt s ∧ elected l t ∧ elected l2 t2 ∧ t2 ≠ t)
 }
 
 end Members
