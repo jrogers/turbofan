@@ -162,9 +162,9 @@ before appending.
   members, on real machines (`scripts/aws-jepsen.sh`).
 - **Formal verification:** Raft's rules, with Turbofan's own for damaged logs, changes of members, reads and
   snapshots, are model-checked in TLA+ (`crates/turbofan/tla`), on small clusters. In Lean, one leader a term and
-  leader completeness are proved for any number of servers, with fixed members (`veil`), on a model of the rules;
-  and the Rust's own decisions on votes, commits and leases are proved to follow them (`aeneas`). The proof through
-  changes of members isn't finished ([#46](https://github.com/jrogers/turbofan/issues/46)).
+  leader completeness are proved for any number of servers (`veil`), on models of the rules: through damaged logs, and
+  through changes of members, but not yet both at once ([#59](https://github.com/jrogers/turbofan/issues/59)). The
+  Rust's own decisions on votes, commits and leases are proved to follow the rules (`aeneas`).
   [ARCHITECTURE.md](https://github.com/jrogers/turbofan/blob/main/docs/ARCHITECTURE.md#how-its-tested) says what each covers.
 
 ```sh
