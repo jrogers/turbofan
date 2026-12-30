@@ -9,6 +9,9 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["sbe", "binary", "encoding", "codegen", "serialization"]
 categories = ["encoding", "development-tools::build-utils"]
+# The tests use SBE's example schema, which is Apache-2.0 only (tests/sbe/NOTICE): left out, all
+# that's published is under both licences.
+exclude = ["tests"]
 
 [dependencies]
 # Reads schemas, for the generator.

@@ -12,7 +12,7 @@ yanked = "deny"
 ignore = []
 
 [licenses]
-# Turbofan is Apache-2.0, so dependencies must be compatible with it. An expression with OR passes
+# Turbofan is MIT OR Apache-2.0, so dependencies must be compatible with it. An expression with OR passes
 # if any choice is allowed.
 # Add a licence here only once a dependency needs it.
 # ISC and BSD-3-Clause: rustls, aws-lc-rs and their crypto dependencies.

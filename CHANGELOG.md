@@ -4,6 +4,13 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
+## Unreleased
+
+### Changed
+
+- Licensed under MIT or Apache-2.0, at your option, not Apache-2.0 alone. `turbofan-sbe` is published
+  without its tests, which use SBE's example schema, under Apache-2.0 only.
+
 ## 0.15.4 (2026-12-30)
 
 ### Fixed
