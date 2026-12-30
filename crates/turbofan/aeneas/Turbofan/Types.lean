@@ -21,7 +21,7 @@ set_option maxRecDepth 2048
 namespace turbofan
 
 /-- [turbofan::raft::election::Ask]
-    Source: 'crates/turbofan/src/raft/election.rs', lines 202:0-210:1 -/
+    Source: 'crates/turbofan/src/raft/election.rs', lines 212:0-220:1 -/
 structure raft.election.Ask where
   term : Std.U64
   last_term : Std.U64
@@ -31,7 +31,7 @@ structure raft.election.Ask where
   «from» : Std.U8
 
 /-- [turbofan::raft::election::Voter]
-    Source: 'crates/turbofan/src/raft/election.rs', lines 213:0-223:1 -/
+    Source: 'crates/turbofan/src/raft/election.rs', lines 223:0-233:1 -/
 structure raft.election.Voter where
   term : Std.U64
   vote : Option Std.U8
@@ -42,7 +42,7 @@ structure raft.election.Voter where
   leader_seen : Bool
 
 /-- [turbofan::raft::replication::Take]
-    Source: 'crates/turbofan/src/raft/replication.rs', lines 394:0-401:1 -/
+    Source: 'crates/turbofan/src/raft/replication.rs', lines 397:0-404:1 -/
 @[discriminant isize]
 inductive raft.replication.Take where
 | Skip : raft.replication.Take

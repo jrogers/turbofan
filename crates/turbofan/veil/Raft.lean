@@ -191,19 +191,12 @@ ghost relation MayStand (i : server) :=
   let demoted := at_ > commitIndex i ∧ i ∈ (ConfigAt i (log i) (at_ - 1)).voters
   ¬ sSet.isEmpty (Members c) ∧ (i ∉ c.learners ∨ demoted)
 
--- \* `won`: a majority, and one more for each voter in doubt; but from three voters, at most every
--- \* voter. Below three, one in doubt elects no one: the voter its torn tail added, or the one it
--- \* removed, may be the only other to hold what was committed.
--- Won(i) ==
---     LET c == Config(i)
---         need == Quorum(c) + Cardinality(doubted[i])
---         voters == Cardinality(c.voters)
---     IN Cardinality(votes[i]) >= IF voters >= 3 \/ doubted[i] = {} THEN Min({need, voters}) ELSE need
+-- \* `won`: a majority, and one more for each voter in doubt. Every voter's votes aren't enough: the
+-- \* voter a torn tail added, or the one it removed, may be the only other to hold what was
+-- \* committed (`MCDoubtMembersTrace`).
+-- Won(i) == Cardinality(votes[i]) >= Quorum(Config(i)) + Cardinality(doubted[i])
 ghost relation Won (i : server) :=
-  let c := ConfigAt i (log i) (log i).length
-  let need := Quorum c + sSet.count (doubted i)
-  let voters := sSet.count c.voters
-  sSet.count (votes i) ≥ (if voters ≥ 3 ∨ sSet.isEmpty (doubted i) then min need voters else need)
+  sSet.count (votes i) ≥ Quorum (ConfigAt i (log i) (log i).length) + sSet.count (doubted i)
 
 -- \* One member added, as a voter or a learner; removed, leaving a voter; or its role changed.
 -- NextConfigs(c) ==

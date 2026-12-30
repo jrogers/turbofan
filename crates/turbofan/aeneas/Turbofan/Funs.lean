@@ -22,7 +22,7 @@ set_option maxRecDepth 2048
 namespace turbofan
 
 /-- [turbofan::raft::election::ballot]:
-    Source: 'crates/turbofan/src/raft/election.rs', lines 238:0-254:1 -/
+    Source: 'crates/turbofan/src/raft/election.rs', lines 248:0-264:1 -/
 def raft.election.ballot
   (ask : raft.election.Ask) (me : raft.election.Voter) :
   Result (Bool × Bool)
@@ -101,35 +101,28 @@ def raft.election.ballot
       else ok (ask1.term > me.term, false)
 
 /-- [turbofan::raft::election::quorum]:
-    Source: 'crates/turbofan/src/raft/election.rs', lines 257:0-259:1 -/
+    Source: 'crates/turbofan/src/raft/election.rs', lines 267:0-269:1 -/
 def raft.election.quorum (voters : Std.Usize) : Result Std.Usize := do
   let i ← voters / 2#usize
   i + 1#usize
 
 /-- [turbofan::raft::election::won]:
-    Source: 'crates/turbofan/src/raft/election.rs', lines 267:0-270:1 -/
+    Source: 'crates/turbofan/src/raft/election.rs', lines 277:0-279:1 -/
 def raft.election.won
   (votes : Std.Usize) (voters : Std.Usize) (doubted : Std.Usize) :
   Result Bool
   := do
   let i ← raft.election.quorum voters
-  let need ← i + doubted
-  let need1 ←
-    if voters >= 3#usize
-    then ok (core.cmp.impls.OrdUsize.min need voters)
-    else
-      if doubted = 0#usize
-      then ok (core.cmp.impls.OrdUsize.min need voters)
-      else ok need
-  ok (votes >= need1)
+  let i1 ← i + doubted
+  ok (votes >= i1)
 
 /-- [turbofan::raft::MAX_MEMBERS]
-    Source: 'crates/turbofan/src/raft/mod.rs', lines 142:0-142:33
+    Source: 'crates/turbofan/src/raft/mod.rs', lines 145:0-145:33
     Visibility: public -/
 @[global_simps, irreducible] def raft.MAX_MEMBERS : Std.Usize := 7#usize
 
 /-- [turbofan::raft::quorum_highest]: loop body 2:
-    Source: 'crates/turbofan/src/raft/mod.rs', lines 431:8-436:9 -/
+    Source: 'crates/turbofan/src/raft/mod.rs', lines 434:8-439:9 -/
 @[rust_loop_body]
 def raft.quorum_highest_loop0_loop0_loop0.body
   (all : Array Std.U64 7#usize) (len : Std.Usize) (value : Std.U64)
@@ -147,7 +140,7 @@ def raft.quorum_highest_loop0_loop0_loop0.body
   else ok (done reach)
 
 /-- [turbofan::raft::quorum_highest]: loop 2:
-    Source: 'crates/turbofan/src/raft/mod.rs', lines 431:8-436:9 -/
+    Source: 'crates/turbofan/src/raft/mod.rs', lines 434:8-439:9 -/
 @[rust_loop]
 def raft.quorum_highest_loop0_loop0_loop0
   (all : Array Std.U64 7#usize) (len : Std.Usize) (value : Std.U64)
@@ -160,7 +153,7 @@ def raft.quorum_highest_loop0_loop0_loop0
     (reach, j)
 
 /-- [turbofan::raft::quorum_highest]: loop body 1:
-    Source: 'crates/turbofan/src/raft/mod.rs', lines 429:4-441:5 -/
+    Source: 'crates/turbofan/src/raft/mod.rs', lines 432:4-444:5 -/
 @[rust_loop_body]
 def raft.quorum_highest_loop0_loop0.body
   (quorum : Std.Usize) (all : Array Std.U64 7#usize) (len : Std.Usize)
@@ -191,7 +184,7 @@ def raft.quorum_highest_loop0_loop0.body
   else ok (done best)
 
 /-- [turbofan::raft::quorum_highest]: loop 1:
-    Source: 'crates/turbofan/src/raft/mod.rs', lines 429:4-441:5 -/
+    Source: 'crates/turbofan/src/raft/mod.rs', lines 432:4-444:5 -/
 @[rust_loop]
 def raft.quorum_highest_loop0_loop0
   (quorum : Std.Usize) (all : Array Std.U64 7#usize) (len : Std.Usize)
@@ -204,7 +197,7 @@ def raft.quorum_highest_loop0_loop0
     (best, i)
 
 /-- [turbofan::raft::quorum_highest]: loop body 0:
-    Source: 'crates/turbofan/src/raft/mod.rs', lines 415:4-443:1 -/
+    Source: 'crates/turbofan/src/raft/mod.rs', lines 418:4-446:1 -/
 @[rust_loop_body]
 def raft.quorum_highest_loop0.body
   {T0 : Type _} {Clause0_IntoIter : Type _}
@@ -234,7 +227,7 @@ def raft.quorum_highest_loop0.body
       ok (cont (iter1, a, len1))
 
 /-- [turbofan::raft::quorum_highest]: loop 0:
-    Source: 'crates/turbofan/src/raft/mod.rs', lines 415:4-443:1 -/
+    Source: 'crates/turbofan/src/raft/mod.rs', lines 418:4-446:1 -/
 @[rust_loop]
 def raft.quorum_highest_loop0
   {T0 : Type _} {Clause0_IntoIter : Type _}
@@ -251,7 +244,7 @@ def raft.quorum_highest_loop0
     (iter, all, len)
 
 /-- [turbofan::raft::quorum_highest]:
-    Source: 'crates/turbofan/src/raft/mod.rs', lines 412:0-443:1 -/
+    Source: 'crates/turbofan/src/raft/mod.rs', lines 415:0-446:1 -/
 def raft.quorum_highest
   {T0 : Type _} {Clause0_IntoIter : Type _}
   (coreitertraitscollectIntoIteratorT0U64Clause0_IntoIterInst :
@@ -286,7 +279,7 @@ def raft.reads.renewed
   else ok «until»
 
 /-- [turbofan::raft::replication::counted]:
-    Source: 'crates/turbofan/src/raft/replication.rs', lines 388:0-390:1 -/
+    Source: 'crates/turbofan/src/raft/replication.rs', lines 391:0-393:1 -/
 def raft.replication.counted
   {T0 : Type _} (coreopsfunctionFnOnceT0TupleU64OptionU64Inst :
   core.ops.function.FnOnce T0 Std.U64 (Option Std.U64)) (commit : Std.U64)
@@ -309,7 +302,7 @@ def raft.replication.counted
   else ok commit
 
 /-- [turbofan::raft::replication::take]:
-    Source: 'crates/turbofan/src/raft/replication.rs', lines 405:0-415:1 -/
+    Source: 'crates/turbofan/src/raft/replication.rs', lines 408:0-418:1 -/
 def raft.replication.take
   {T0 : Type _} (coreopsfunctionFnOnceT0TupleU64OptionU64Inst :
   core.ops.function.FnOnce T0 Std.U64 (Option Std.U64)) (index : Std.U64)

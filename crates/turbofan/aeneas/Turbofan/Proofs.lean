@@ -24,21 +24,16 @@ theorem quorum_spec (voters : Usize) (h : voters.val / 2 + 1 ≤ Usize.max) :
   unfold raft.election.quorum
   step*
 
-/-- `Raft.tla`'s `Won`: a majority and one more per voter in doubt; from three voters, or with
-none in doubt, at most every voter. It panics only if that need overflows. -/
+/-- `Raft.tla`'s `Won`: a majority and one more per voter in doubt. It panics only if that need
+overflows. -/
 theorem won_spec (votes voters doubted : Usize)
     (h : voters.val / 2 + 1 + doubted.val ≤ Usize.max) :
     raft.election.won votes voters doubted ⦃ b =>
-      let need := voters.val / 2 + 1 + doubted.val
-      b = decide (votes.val ≥ if voters.val ≥ 3 ∨ doubted.val = 0 then min need voters.val
-        else need) ⦄ := by
+      b = decide (votes.val ≥ voters.val / 2 + 1 + doubted.val) ⦄ := by
   unfold raft.election.won
   step with quorum_spec as ⟨ q, hq ⟩
   step as ⟨ need, hneed ⟩
-  have hv : (voters ≥ 3#usize) ↔ voters.val ≥ 3 := by scalar_tac
-  have hd : (doubted = 0#usize) ↔ doubted.val = 0 := by scalar_tac
-  by_cases h3 : voters.val ≥ 3 <;> by_cases h0 : doubted.val = 0 <;>
-    simp_all [core.cmp.impls.OrdUsize.min, min_def] <;> split_ifs <;> (try simp_all) <;> scalar_tac
+  simp_all
 
 /-- How many of `xs` reach `v`. -/
 def reach (xs : List U64) (v : U64) : Nat := xs.countP (fun w => v.val ≤ w.val)
@@ -273,20 +268,13 @@ theorem counted_spec {F : Type} (inst : core.ops.function.FnOnce F U64 (Option U
     refine ⟨?_, le_refl _, fun h => absurd rfl h⟩
     rw [if_neg (by scalar_tac)]
 
-/-- What `Won` (`won_spec`) means for `veil/Logs.lean`: with `doubted` among `votes` and those
-among the `voters` (as `Raft.tla` keeps them), winning takes a majority of votes not in doubt
-(`BecomeLeader`'s quorum), or every voter's (`BecomeLeaderByAll`). -/
+/-- What `Won` (`won_spec`) means for `veil/Logs.lean`: with `doubted` among `votes`, winning takes
+a majority of votes not in doubt (`BecomeLeader`'s quorum). -/
 theorem won_doubt_rule {α : Type} [DecidableEq α] (voters votes doubted : Finset α)
-    (hv : votes ⊆ voters) (hd : doubted ⊆ votes)
-    (h : votes.card ≥ (let need := voters.card / 2 + 1 + doubted.card
-      if voters.card ≥ 3 ∨ doubted.card = 0 then min need voters.card else need)) :
-    (votes \ doubted).card ≥ voters.card / 2 + 1 ∨ votes = voters := by
+    (hd : doubted ⊆ votes) (h : votes.card ≥ voters.card / 2 + 1 + doubted.card) :
+    (votes \ doubted).card ≥ voters.card / 2 + 1 := by
   rw [Finset.card_sdiff_of_subset hd]
-  have hle : votes.card ≤ voters.card := Finset.card_le_card hv
-  by_cases hall : votes.card ≥ voters.card
-  · exact Or.inr (Finset.eq_of_subset_of_card_le hv hall)
-  · left
-    split_ifs at h <;> simp only [ge_iff_le] at h <;> omega
+  omega
 
 /-- `Raft.tla`'s `HandleRequestVote`: whether the node takes the candidate's term, and grants
 its vote. A request, from a voter that has heard a leader within an election timeout and doesn't

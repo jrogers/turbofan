@@ -54,12 +54,12 @@
 //! restart, arriving late, says less than the node acknowledged. The driver then ends the doubt
 //! on disk ([`Persist::Trust`]).
 //! Meanwhile its votes say so, and an election needs a vote more than a majority for each voter
-//! in doubt, its own included (or, from three voters, every member): however many of those lost a
-//! committed entry, the voters then still include one that holds it, if any node still does, and
-//! turns down a candidate without it. With fewer, every member isn't enough: the dropped tail may
-//! have held a change adding a voter, the other that holds what was committed since. After a power
-//! cut that tears every node's log, all of them doubt, and an election needs every member up; in a
-//! cluster of one or two voters, an operator, ending the doubt.
+//! in doubt, its own included: however many of those lost a committed entry, a majority of the
+//! voters don't doubt, one of which holds it, and turns down a candidate without it. That may be
+//! more votes than there are voters (one in doubt of one or two, two of three or four), and then
+//! no one is elected until an operator ends a doubt. Every voter's votes wouldn't do: the dropped
+//! tails may have held a change adding a voter, by now the only one to hold what was committed,
+//! which a candidate without the change doesn't ask.
 //!
 //! **The driver's one rule:** perform each [`Outputs`]' `persist` operations in order, batch
 //! after batch, and make them durable; then call [`Raft::on_persisted`] with the

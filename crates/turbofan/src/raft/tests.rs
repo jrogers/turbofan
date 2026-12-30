@@ -424,8 +424,25 @@ fn two_voters_one_in_doubt_elect_no_one() {
     assert_eq!(raft.role(), Role::PreCandidate, "every member, but two");
 }
 
+/// Three voters, two in doubt: every vote isn't enough. The tails they dropped may have held a
+/// change adding a fourth voter, which alone still holds it and what came after, and which this
+/// candidate, that never had the change, doesn't ask (#59).
+#[test]
+fn three_voters_two_in_doubt_elect_no_one() {
+    let mut raft = Raft::new(config(3, &[1, 2, 3]), Meta { term: 1, vote: None }, None, entries(&[1]), 0);
+    let round = raft.next_deadline();
+    raft.on_tick(round);
+    raft.take_outputs();
+    for from in [1, 2] {
+        let mut frame = Vec::new();
+        codec::encode_frame(&wire::Vote { term: 2, granted: 1, pre_vote: 1, doubt: 1, round }, &mut frame).unwrap();
+        raft.on_message(NodeId(from), &decode(&frame), round);
+    }
+    assert_eq!(raft.role(), Role::PreCandidate, "every voter, two in doubt");
+}
+
 /// A member being added has the log before the entry that adds it, so it knows no members, but
-/// it votes: when the voters in doubt take every member's vote, an election needs its, and
+/// it votes: when a voter in doubt takes every member's vote, an election needs its, and
 /// without it none is ever won (a nightly simulation's seed 420189338040480).
 #[test]
 fn a_member_that_has_the_log_but_not_its_members_votes() {
@@ -437,18 +454,16 @@ fn a_member_that_has_the_log_but_not_its_members_votes() {
     Record { term: 1, index: 2, payload: &adding }.encode_into(&mut records);
     let mut leader_log = Entries::from_records(&records, usize::MAX);
     leader_log.doubt();
-    let mut follower_log = entries(&[1]);
-    follower_log.doubt();
     let meta = Meta { term: 1, vote: None };
     let mut rafts = vec![
         Raft::new(config(1, &[1, 2, 3]), meta, None, leader_log, 0),
-        Raft::new(config(2, &[1, 2, 3]), meta, None, follower_log, 0),
+        Raft::new(config(2, &[1, 2, 3]), meta, None, entries(&[1]), 0),
         Raft::new(config(3, &[1, 2, 3]), meta, None, entries(&[1]), 0),
         Raft::new(config(4, &[]), meta, None, entries(&[1]), 0),
     ];
     assert_eq!(ids(rafts[0].members()), [1, 2, 3, 4]);
     assert!(rafts[3].members().is_empty());
-    // Four voters, two in doubt: a majority of three and two more, so all four.
+    // Four voters, one in doubt: a majority of three and one more, so all four.
     elect(&mut rafts, &[1, 2, 3, 4], 1, 0);
 }
 

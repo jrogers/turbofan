@@ -15,16 +15,13 @@ at least what its counterparts in `Raft.tla` do:
   truncating the conflict and appending gives, given log matching). It acks every index to there.
 * `Commit` is `AdvanceCommit`: an entry of the leader's term that a quorum has acked; the entries
   before it are committed with it.
-* `Crash` keeps the log. `TornCrash` cuts it, to any shorter length, while every committed entry
-  is still held by some node (the fault model's limit: `Held`), and puts the node in doubt: what
-  it acked from terms up to now (`doubtSince`) it may have lost. Doubt ends when it takes an
-  entry of a later term. A vote cast in doubt is marked (`doubtVote`).
+* `Crash` keeps the log. `TornCrash` cuts it, to any shorter length, and puts the node in doubt:
+  what it acked from terms up to now (`doubtSince`) it may have lost. That's more than
+  `Raft.tla` allows, which keeps each committed entry on some node: none need be left here.
+  Doubt ends when it takes an entry of a later term. A vote cast in doubt is marked
+  (`doubtVote`).
 * `BecomeLeader` is `Won`'s doubt rule: a quorum whose votes are not in doubt (a majority and a
-  vote more for each in doubt has one), or (`BecomeLeaderByAll`) every server's vote. The second
-  is looser than the code, which also wants three voters or more; it is safe given `Held` and a
-  fixed membership: a committed entry is held by some voter, and that voter, before voting for a
-  candidate without it, held it again only from a later leader, whose own votes came the same
-  way, down to a vote the up-to-date check refused (`cap_safe`, `regain`, `regain_req`).
+  vote more for each in doubt has one).
 
 Proving it: an entry its leader had acked is still held by the node, or can no longer be committed
 (`lost`), or the node is in doubt about it (`acked_held`). `BecomeLeader` asserts its term's log is
@@ -100,10 +97,6 @@ ghost relation dead (T : term) (I : index) :=
 -- or `T`'s leader no longer leads, and didn't commit it.
 ghost relation frozen (T : term) (I : index) := ¬ leads T ∧ ¬ cmt T I
 ghost relation lost (T : term) (I : index) := dead T I ∨ frozen T I
--- `S` can never vote for `C` in `T`.
-ghost relation cantVote (S : server) (C : server) (T : term) :=
-  (tot.le T (currentTerm S) ∧ T ≠ currentTerm S) ∨ (votedIn S T ∧ ¬ voted S T C)
-
 after_init {
   currentTerm S := zeroT
   voted S T C := false
@@ -174,11 +167,9 @@ action Crash (i : server) {
     doubtSince i := currentTerm i
 }
 
--- TornCrash(i): the log cut to `k`, while every committed entry is still held by some node.
+-- TornCrash(i): the log cut to `k`.
 action TornCrash (i : server) (k : index) {
   require itot.le k (len i) ∧ k ≠ len i
-  require ∀ T N, committed T N →
-    (∃ S, S ≠ i ∧ holds S N T) ∨ (itot.le N k ∧ entry (src i) N T)
   let e :| (k = zeroI ∧ e = zeroT) ∨ (k ≠ zeroI ∧ entry (src i) k e)
   if isLeader i then
     leads (currentTerm i) := false
@@ -210,28 +201,11 @@ action GrantVote (i : server) (c : server) (t : term) {
 }
 
 -- BecomeLeader(i), once it has `Won`: a majority, and a vote more for each in doubt, so the votes
--- not in doubt a majority; or (`BecomeLeaderByAll`) every voter's. Its log becomes the log of its
--- term's leader.
+-- not in doubt a majority. Its log becomes the log of its term's leader.
 action BecomeLeader (i : server) (q : quorum) {
   require isCand i
   let t := currentTerm i
   require ∀ S, member S q → voteMsg S i t ∧ ¬ doubtVote S i t
-  -- Proved once here (quorums intersect), not again in each invariant's check.
-  assert ∀ I E, ¬ entry t I E
-  elected i t := true
-  leads t := true
-  isCand i := false
-  isLeader i := true
-  entry t I E := decide $ itot.le I (len i) ∧ entry (src i) I E
-  leaderLen t := len i
-  acked i t I := decide $ I ≠ zeroI ∧ itot.le I (len i)
-  src i := t
-}
-
-action BecomeLeaderByAll (i : server) {
-  require isCand i
-  let t := currentTerm i
-  require ∀ S, voteMsg S i t
   -- Proved once here (quorums intersect), not again in each invariant's check.
   assert ∀ I E, ¬ entry t I E
   elected i t := true
@@ -354,19 +328,6 @@ invariant [acked_held] acked S T I ∧ entry T I T →
 invariant [vote_had] voteMsg S C T2 ∧ acked S T I ∧ entry T I T ∧ tot.le T T2 ∧ T ≠ T2 →
   reqHas C T2 I T ∨ lost T I ∨ doubtVote S C T2
 invariant [leader_had] elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧ entry T I T → entry T2 I T ∨ lost T I
-
--- Why every voter's votes are enough: a committed entry is always held by some node; and while a
--- candidate lacking it stands, by one that hasn't voted for it, or by a voter that can't. A
--- holder that voted for it held the entry only since, from a later leader: and that leader's
--- election had a voter that can't, or a voter that got the entry again from one later still.
-invariant [committed_held] committed T N → ∃ S, holds S N T
-invariant [cap_safe] committed T N ∧ tot.le T T2 ∧ T ≠ T2 ∧ voteMsg C C T2 ∧ ¬ reqHas C T2 N T →
-  ∃ S, ¬ voteMsg S C T2 ∧ (holds S N T ∨ cantVote S C T2)
-invariant [regain] holds S N T ∧ entry T N T ∧ voteMsg S C T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧
-  ¬ reqHas C T2 N T → lost T N ∨ ∃ S2, ¬ voteMsg S2 C T2 ∧ cantVote S2 C T2
-invariant [regain_req] voteMsg L L T3 ∧ reqHas L T3 N T ∧ entry T N T ∧ voteMsg L C T2 ∧
-  tot.le T T2 ∧ T ≠ T2 ∧ tot.le T2 T3 ∧ T2 ≠ T3 ∧ ¬ reqHas C T2 N T →
-  lost T N ∨ ∃ S2, ¬ voteMsg S2 C T2 ∧ cantVote S2 C T2
 
 #gen_spec
 

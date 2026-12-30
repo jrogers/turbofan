@@ -239,8 +239,8 @@ pub(super) struct Voter {
 /// with no log, its vote could elect a removed node, standing in members the cluster has left.
 /// One with members or a log votes, even before it's among them, as Raft has a new member do; its
 /// log then turns a stale candidate down. A member being added may have the log before the entry
-/// that adds it, and so no members: its vote may be one an election needs, the voters in doubt
-/// taking every member's. A pre-vote takes no term, and is granted only if no
+/// that adds it, and so no members: its vote may be one an election needs, a voter in doubt
+/// taking one more. A pre-vote takes no term, and is granted only if no
 /// leader is heard. Leader stickiness (the Raft thesis, §4.2.3): within an election timeout of
 /// hearing a leader, a candidate it didn't hand over to is refused, its term not taken. Every ack
 /// promised this ([`wire::AppendAck::lease_window`]): a read lease counts on it. A leader votes as
@@ -269,12 +269,11 @@ pub(super) fn quorum(voters: usize) -> usize {
 }
 
 /// `votes` of `voters`, `doubted` of them in doubt, win an election: a majority, and one more for
-/// each voter in doubt. Or from three voters, every member's: one that holds what a doubter
-/// dropped is among them, even a change of members it dropped (committed with two of the voters
-/// it added one to, if three). Not below: two voters, and one doubts, the voter its dropped tail
-/// added may be the only other to hold what was committed, and neither of them is asked (a
-/// nightly simulation's seed 445203634240196).
+/// each voter in doubt, so that those not in doubt are a majority, and one holds each committed
+/// entry. Even when that's more votes than there are voters, and no one can win: every voter's
+/// votes aren't enough, for what the doubters dropped may have held a change adding a voter, by
+/// now the only one to hold what was committed, and this candidate, without the change, doesn't
+/// ask it (#59; `tla/MCDoubtMembersTrace.tla`).
 pub(super) fn won(votes: usize, voters: usize, doubted: usize) -> bool {
-    let need = quorum(voters) + doubted;
-    votes >= if voters >= 3 || doubted == 0 { need.min(voters) } else { need }
+    votes >= quorum(voters) + doubted
 }

@@ -4,6 +4,18 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
+## Unreleased
+
+### Fixed
+
+- Voters in doubt could lose a committed entry. From three voters, every voter's votes elected a
+  leader however many doubted; but the tails the doubters dropped may have held a change adding a
+  voter, by then the only one to hold what was committed, which a candidate without the change
+  didn't ask. With two of three or four voters in doubt, three of five or six, or four of seven, no
+  one is elected now until an operator ends a doubt, as was already so with one in doubt of one or
+  two (see the guide's *A log in doubt*). While nodes of both versions run, an older one still
+  counts votes the old way. Found by working out what a proof needs (#59).
+
 ## 0.15.3 (2026-12-25)
 
 ### Changed
