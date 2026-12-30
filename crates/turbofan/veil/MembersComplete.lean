@@ -72,6 +72,15 @@ function par (C : config) : config
 function bT (C : config) : term
 function bI (C : config) : index
 function wN (C : config) : index
+-- Ghost: the least term after each with a leader, once there is one (`hasNext`), and its
+-- leader, for arguments that take the first leader after a term.
+relation hasNext (T : term)
+function nextL (T : term) : term
+function nextW (T : term) : server
+-- Likewise the greatest term before each with a leader (`hasPrev`), and its leader.
+relation hasPrev (T : term)
+function prevL (T : term) : term
+function prevW (T : term) : server
 
 #gen_state
 
@@ -135,6 +144,10 @@ after_init {
   bT C := zeroT
   bI C := zeroI
   wN C := zeroI
+  hasNext T := false
+  nextL T := zeroT
+  hasPrev T := false
+  prevL T := zeroT
 }
 
 -- StartElection(i): a later term, its own vote in it, and its log in its RequestVote.
@@ -192,6 +205,26 @@ action BecomeLeader (i : server) (q : quorum) {
     itot.le J N ∧ entry T0 J E → reqHas L t J E
   -- Election safety, as `MembersElect.lean` proves it (of the state after this step).
   require ∀ L, ¬ elected L t
+  -- `Members.lean`'s lemmas, which it asserts here. It proves them from completeness for this log,
+  -- so they come after the assert above, which must not use them.
+  -- An earlier leader not yet fenced has the configuration this log has, or this log's is the one
+  -- before it and no voter acked the change, or one a change apart and that leader committed
+  -- nothing and no voter acked an entry of its term.
+  require ∀ T, (∃ L, elected L T) ∧ tot.le T t ∧ T ≠ t ∧ ¬ fenced T →
+    cfgAt (src i) (len i) = cfgAt T (leaderLen T) ∨
+    (born (cfgAt T (leaderLen T)) ∧ cfgAt (src i) (len i) = par (cfgAt T (leaderLen T)) ∧
+      ∀ S, member S q → ¬ acked S T (bI (cfgAt T (leaderLen T)))) ∨
+    (¬ hasCommit T ∧
+      (adj (cfgAt (src i) (len i)) (cfgAt T (leaderLen T)) ∨
+        adj (cfgAt T (leaderLen T)) (cfgAt (src i) (len i))) ∧
+      ∀ S N, member S q ∧ entry T N T → ¬ acked S T N)
+  -- And each entry of an earlier leader's own term this log lacks is dead.
+  require ∀ T I, (∃ L, elected L T) ∧ tot.le T t ∧ T ≠ t ∧ entry T I T ∧
+      ¬ (itot.le I (len i) ∧ entry (src i) I T) → dead T I
+  -- And a leader of a later term fences this one from the start: each quorum of this log's
+  -- configuration has a node past it.
+  require (∃ L T2, elected L T2 ∧ tot.le t T2 ∧ t ≠ T2) →
+    ∀ Q, qcfg Q (cfgAt (src i) (len i)) → ∃ S, member S Q ∧ ¬ tot.le (currentTerm S) t
   elected i t := true
   isCand i := false
   isLeader i := true
@@ -200,6 +233,12 @@ action BecomeLeader (i : server) (q : quorum) {
   cfgAt t I := cfgAt (src i) I
   acked i t I := decide $ I ≠ zeroI ∧ itot.le I (len i)
   src i := t
+  nextW T := if tot.le T t ∧ T ≠ t ∧ (hasNext T → tot.le t (nextL T)) then i else nextW T
+  nextL T := if tot.le T t ∧ T ≠ t ∧ (hasNext T → tot.le t (nextL T)) then t else nextL T
+  hasNext T := decide $ hasNext T ∨ (tot.le T t ∧ T ≠ t)
+  prevW T := if tot.le t T ∧ T ≠ t ∧ (hasPrev T → tot.le (prevL T) t) then i else prevW T
+  prevL T := if tot.le t T ∧ T ≠ t ∧ (hasPrev T → tot.le (prevL T) t) then t else prevL T
+  hasPrev T := decide $ hasPrev T ∨ (tot.le t T ∧ T ≠ t)
 }
 
 -- ClientRequest(i): an entry of its term, at the next index.
@@ -226,6 +265,12 @@ action ChangeMembers (i : server) (j : index) (c : config) {
   -- Each change a configuration of its own (a version), so the one it has now is the last change's.
   require ∀ T I, cfgAt T I ≠ c
   let n :| cmtIn t n (cfgAt t (len i)) ∧ cfgAt t n = cfgAt t (len i)
+  -- `Members.lean`'s lemmas, which it asserts here: having committed in this configuration, the
+  -- leader is fenced, and its entries dead, only by a quorum of it.
+  require fenced t →
+    ∃ Q, qcfg Q (cfgAt t (len i)) ∧ ∀ S, member S Q → ¬ tot.le (currentTerm S) t
+  require ∀ I, entry t I t ∧ dead t I →
+    ∃ Q, qcfg Q (cfgAt t (len i)) ∧ ∀ S, member S Q → ¬ tot.le (currentTerm S) t ∧ ¬ acked S t I
   born c := true
   par c := cfgAt t (len i)
   bT c := t
@@ -346,6 +391,20 @@ trusted invariant [vote_had] voteMsg S C T2 ∧ acked S T I ∧ entry T I T ∧ 
 trusted invariant [stale_fenced] elected L T ∧ elected L2 T2 ∧ tot.le T T2 ∧ T ≠ T2 → fenced T
 trusted invariant [leader_had] elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 ∧ entry T I T → entry T2 I T ∨ dead T I
 
+-- The first leader after a term (ghost).
+trusted invariant [next_elected] hasNext T → elected (nextW T) (nextL T) ∧ tot.le T (nextL T) ∧ T ≠ nextL T
+trusted invariant [next_least] elected L T2 ∧ tot.le T T2 ∧ T ≠ T2 → hasNext T ∧ tot.le (nextL T) T2
+
+-- A leader's log is its request's up to the request's length, of its own term after.
+trusted invariant [req_src] voteMsg C C T → tot.le (reqSrc C T) T ∧ reqSrc C T ≠ T
+trusted invariant [leader_req] elected L T ∧ itot.le J (reqLen L T) →
+  (entry T J E ↔ entry (reqSrc L T) J E) ∧ cfgAt T J = cfgAt (reqSrc L T) J
+trusted invariant [leader_own] elected L T ∧ entry T J E ∧ ¬ itot.le J (reqLen L T) → E = T
+
+-- The last leader before a term (ghost).
+trusted invariant [prev_elected] hasPrev T → elected (prevW T) (prevL T) ∧ tot.le (prevL T) T ∧ prevL T ≠ T
+trusted invariant [prev_greatest] elected L T0 ∧ tot.le T0 T ∧ T0 ≠ T → hasPrev T ∧ tot.le T0 (prevL T)
+
 -- Why: a log missing a committed entry misses one committed (no later) under a configuration
 -- near its own, so a quorum that elects it meets a quorum that acked that entry.
 invariant [miss_near] (∃ L, elected L T) ∧ itot.le K (leaderLen T) ∧ committed T0 N ∧
@@ -358,8 +417,14 @@ invariant [miss_near] (∃ L, elected L T) ∧ itot.le K (leaderLen T) ∧ commi
 -- Parked (#46): `LeaderCompleteness` and `cmt_cfg` hold, given `miss_near`; no counterexample,
 -- but cvc5 leaves `miss_near` (at `BecomeLeader`, `ChangeMembers` and `Commit`) and the
 -- `BecomeLeader` assert unknown within the timeout. `#check_invariants` runs them, in about 40
--- minutes.
-
+-- minutes, and leaves `miss_near` at `ClientRequest` unknown too, proved here.
+-- A client's entry is past the end of its leader's log, which every commit is within. cvc5 proves
+-- it from these invariants, but not, in time, with all of them in hand.
+prove_veil_invariant_goal ClientRequest miss_near using wp by
+  rcases hinv with ⟨-, -, -, -, -, -, -, -, -, -, -, h_leader_log, -, h_entry_index, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, -, h_committed_in, -, -, -, -, -, -, -, -, h_cmt_cfg, -, -, -, -, -, -, -, -, -, -, -, -, h_miss_near⟩
+  veil_intro_ho
+  veil_fol !
+  veil_smt
 
 -- Not vacuous: an entry can be committed (by a leader its own quorum, if quorums may be one node).
 sat trace { }
