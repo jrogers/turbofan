@@ -14,8 +14,11 @@ before writing code.
   generated code, and only as `docs/WIRE.md` allows: old and new nodes run side
   by side. A generator change: `SBE_REGENERATE=1 cargo test -p turbofan-sbe` rewrites its
   checked-in test codecs.
-- Services live in repositories of their own, depending on it by git (or crates.io). A framework
-  change can break one: check it there with `cargo update -p turbofan` and its `scripts/check.sh`.
+- Services live in repositories of their own, depending on it from crates.io. A framework change can
+  break one: before releasing it, check it there with a temporary `[patch.crates-io]` in the service's
+  `Cargo.toml` (`turbofan = { path = "<this checkout>/crates/turbofan" }`, and `turbofan-sbe` likewise
+  if it depends on it) and its `scripts/check.sh`, then take the patch out, `Cargo.lock`'s change too. After a breaking bump, the service's version
+  requirement must be raised for the patch to apply.
 - Planned work is in GitHub issues (`gh issue list`), each with its size (S, M or L) in the body
   and `research` or `needs-linux` where they apply; a commit that does one closes it ("Closes #12").
 - `scripts/check.sh` (fmt, clippy `-D warnings`, tests, rustdoc, no 0.x dependency's type in the
