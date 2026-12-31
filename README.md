@@ -189,6 +189,14 @@ scripts/fuzz.sh    # fuzz the cluster's network inputs (nightly and cargo-fuzz)
 [docs/ARCHITECTURE.md](https://github.com/jrogers/turbofan/blob/main/docs/ARCHITECTURE.md) is an overview of how they fit
 together.
 
+## AI involvement
+
+Most of Turbofan's code, tests and documentation was written with AI, under the maintainer's
+direction, and the commits it worked on name it as co-author. Judge it by its evidence, which you
+can run yourself: the deterministic simulation, the Jepsen tests, fuzzing, the
+[TLA+ model](https://github.com/jrogers/turbofan/tree/main/crates/turbofan/tla) of the protocol, and the Lean proofs
+([Testing](#testing)). None of that replaces production use, which it hasn't had yet.
+
 ## Releases and security
 
 Releases and what changed in each are in [CHANGELOG.md](https://github.com/jrogers/turbofan/blob/main/CHANGELOG.md). Report security problems

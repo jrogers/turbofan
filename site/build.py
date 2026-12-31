@@ -60,7 +60,7 @@ def main(book: Path, out: Path, ref: str) -> None:
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy(ROOT / "docs" / "assets" / "logo.svg", out / "logo.svg")
     # The image a shared link shows (`og:image`).
-    shutil.copy(ROOT / "docs" / "assets" / "logo-512.png", out / "logo-512.png")
+    shutil.copy(ROOT / "docs" / "assets" / "social.png", out / "social.png")
     page = (ROOT / "site" / "index.html").read_text()
     page = page.replace("{{version}}", version())
     page = page.replace("{{counter}}", highlight(counter()))
