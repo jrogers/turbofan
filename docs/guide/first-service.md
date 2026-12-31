@@ -10,12 +10,14 @@ however you like: `turbofan-sbe` generates SBE codecs from a schema, as the clus
 
 ## Dependencies
 
-Nodes and clients run on [tokio](https://docs.rs/tokio):
+Nodes and clients run on [tokio](https://docs.rs/tokio); `tempfile` is only for the example's data
+directory:
 
 ```toml
 [dependencies]
 turbofan = "0.15"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tempfile = "3"
 ```
 
 The `tls` feature adds TLS on every connection (see [Running a cluster][running]).

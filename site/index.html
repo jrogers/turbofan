@@ -5,6 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Turbofan: replicated state machines in Rust</title>
 <meta name="description" content="Turbofan is a Raft-replicated state machine framework in Rust: write a deterministic service, and a cluster keeps it running through node failures without losing or repeating a message.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://jrogers.github.io/turbofan/">
+<meta property="og:title" content="Turbofan: replicated state machines in Rust">
+<meta property="og:description" content="Turbofan is a Raft-replicated state machine framework in Rust: write a deterministic service, and a cluster keeps it running through node failures without losing or repeating a message.">
+<meta property="og:image" content="https://jrogers.github.io/turbofan/logo-512.png">
+<meta property="og:image:alt" content="The Turbofan logo">
+<meta name="twitter:card" content="summary">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
 <style>
   :root {
@@ -226,7 +233,7 @@
       <div class="card">
         <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div>
         <h3>Simulated, model-checked, proved</h3>
-        <p>A whole cluster and its clients run in one thread from a seed, through crashes mid-write, partitions, and lost, reordered and duplicated messages, with its guarantees checked after every event. Raft's rules are model-checked in TLA+, and their core safety, with fixed members, proved in Lean: <a href="guide/architecture.html#how-its-tested">what's covered</a>.</p>
+        <p>A whole cluster and its clients run in one thread from a seed, through crashes mid-write, partitions, and lost, reordered and duplicated messages, with its guarantees checked after every event. Raft's rules are model-checked in TLA+, and their core safety proved in Lean, on models of the rules, for any number of servers: <a href="guide/architecture.html#how-its-tested">what's covered</a>.</p>
       </div>
       <div class="card">
         <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 4v16"/></svg></div>
@@ -266,8 +273,9 @@
   <section id="performance">
     <h2><a class="anchor" href="#performance">Performance</a></h2>
     <p class="sub">Three nodes on machines of their own, AWS {{bench.machine}} with 8 vCPUs
-    each, their NICs' interrupt moderation off, and the clients on a fourth, over the network,
-    64-byte messages, from the repository's
+    each, and the clients on a fourth, over the network, 64-byte messages. They're tuned: built
+    with fat LTO and for their CPU, on jemalloc, their NICs' interrupt moderation off and
+    interrupts pinned to a CPU of their own. The figures are from the repository's
     benchmark: the median of three runs, each batch synced to the instances' NVMe before it's
     acknowledged, as by default. The <a href="guide/performance.html">guide's performance
     chapter</a> has every run, on other machines too, and how to measure your own.</p>

@@ -90,7 +90,7 @@ above.
 
 ## Running a cluster
 
-`run` gives a service binary its command line. Start three nodes:
+`run` gives a service binary its command line. In a clone of this repository, start three nodes:
 
 ```sh
 cargo run --example counter -- serve --id 1 --data /tmp/counter/1 \
@@ -99,7 +99,14 @@ cargo run --example counter -- serve --id 1 --data /tmp/counter/1 \
     --admin   1=127.0.0.1:7201,2=127.0.0.1:7202,3=127.0.0.1:7203
 ```
 
-Run the same command for nodes 2 and 3. The same binary's other commands operate the cluster:
+Run the same command for nodes 2 and 3. `counter` has no client of its own; for a cluster to type at, run
+`--example lock` the same way, a lock service, then its client, and enter `acquire a 60000`:
+
+```sh
+cargo run --example lock -- client --clients 127.0.0.1:7101,127.0.0.1:7102,127.0.0.1:7103
+```
+
+The same binary's other commands operate the cluster:
 `status`, `snapshot`, `add-member`, `remove-member`, `set-role`, `transfer-leadership`,
 `activate`, `promote`, `shutdown`, `restore` (a new cluster from a snapshot), and `capture` and
 `replay` (a node's log, replayed offline).
@@ -162,9 +169,8 @@ before appending.
   members, on real machines (`scripts/aws-jepsen.sh`).
 - **Formal verification:** Raft's rules, with Turbofan's own for damaged logs, changes of members, reads and
   snapshots, are model-checked in TLA+ (`crates/turbofan/tla`), on small clusters. In Lean, one leader a term and
-  leader completeness are proved for any number of servers (`veil`), on models of the rules: through damaged logs, and
-  through changes of members, but not yet both at once ([#59](https://github.com/jrogers/turbofan/issues/59)). The
-  Rust's own decisions on votes, commits and leases are proved to follow the rules (`aeneas`).
+  leader completeness are proved for any number of servers (`veil`), on models of the rules: through damaged logs and
+  single-server changes of members together. The Rust's own decisions on votes, commits and leases are proved to follow the rules (`aeneas`).
   [ARCHITECTURE.md](https://github.com/jrogers/turbofan/blob/main/docs/ARCHITECTURE.md#how-its-tested) says what each covers.
 
 ```sh
