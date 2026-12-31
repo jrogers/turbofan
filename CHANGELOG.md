@@ -4,6 +4,14 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
+## 0.15.6 (2026-12-31)
+
+### Changed
+
+- The code is 0.15.5's; its documentation is corrected. The guide's first service lists `tempfile`,
+  without which it didn't build, and the README says what's now proved: one leader a term and leader
+  completeness through damaged logs and changes of members together (#59).
+
 ## 0.15.5 (2026-12-30)
 
 ### Changed
