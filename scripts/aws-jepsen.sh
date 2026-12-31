@@ -7,6 +7,7 @@
 #
 # Runs, each into target/aws-jepsen/<run>/<name>/ (Jepsen's store, `lein run serve` shows it):
 #   all            every fault (partitions, packets, kills, pauses, clocks, members), synced, on LazyFS
+#   lease          as all, reads answered from a 270 ms read lease (serve --read-lease)
 #   clock          clock faults alone: bumps, strobes, resets
 #   crash          every fault but clocks, --no-fsync, not on LazyFS: a process killed loses nothing
 #   lazyfs-unsynced  kills on LazyFS, --no-fsync: expected to fail, losing acknowledged appends
@@ -31,7 +32,7 @@ TYPE=${TYPE:-c6i.large}
 CONTROL_TYPE=${CONTROL_TYPE:-c6i.xlarge}
 TIME_LIMIT=${TIME_LIMIT:-300}
 MAX_MINUTES=${MAX_MINUTES:-240}
-RUNS=${RUNS:-all clock crash lazyfs-unsynced}
+RUNS=${RUNS:-all lease clock crash lazyfs-unsynced}
 TAG=turbofan-jepsen
 FAULTS=partition,packet,kill,pause,member
 
@@ -43,6 +44,7 @@ args() {
         # One worker carries out every fault, a clock strobe for up to 30s: six kinds every 10s
         # outrun it, and the backlog grows until a kill is undone minutes late.
         all) echo "--nemesis $FAULTS,clock --nemesis-interval 40 --fsync --lazyfs" ;;
+        lease) echo "$(args all) --read-lease 270" ;;
         clock) echo "--nemesis clock --fsync" ;;
         crash) echo "--nemesis $FAULTS" ;;
         lazyfs-unsynced) echo "--nemesis kill --lazyfs" ;;
