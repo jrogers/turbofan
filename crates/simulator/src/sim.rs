@@ -125,15 +125,17 @@ impl Sim {
     /// and `b` can't reach each other, or, if they can't, can. 4: every link is whole. 5: the leader
     /// hands over to another. 6: the leader takes a snapshot. 7: clients send `a` a second each. 8:
     /// `a` percent of messages between nodes are lost. 9: they take up to `a` milliseconds longer.
-    /// 10: faults begin of themselves (1), or don't (0).
+    /// 10: faults begin of themselves (1), or don't (0). 11: every link
+    /// of node `a` is whole.
     pub fn act(&mut self, op: u32, a: u32, b: u32) {
         match op {
-            0..=2 => {
+            0..=2 | 11 => {
                 let Some(node) = self.node(a) else { return };
                 match op {
                     0 => self.cluster.crash(node),
                     1 => self.cluster.restart(node),
-                    _ => self.cluster.isolate(node),
+                    2 => self.cluster.isolate(node),
+                    _ => self.rejoin(node),
                 }
             }
             3 => {
@@ -208,11 +210,14 @@ impl Sim {
     fn end(&mut self, fault: Fault) {
         match fault {
             Fault::Crashed(node) => self.cluster.restart(node),
-            Fault::Isolated(node) => {
-                for other in self.cluster.ids() {
-                    self.cluster.set_cut(node, other, false);
-                }
-            }
+            Fault::Isolated(node) => self.rejoin(node),
+        }
+    }
+
+    /// Node `node` reaches every other again.
+    fn rejoin(&mut self, node: NodeId) {
+        for other in self.cluster.ids() {
+            self.cluster.set_cut(node, other, false);
         }
     }
 

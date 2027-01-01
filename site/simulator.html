@@ -65,7 +65,7 @@
   .node b { font-size: 0.95rem; }
   .node .what { display: inline-block; color: var(--ink-2); font: 0.8rem var(--mono); font-variant-numeric: tabular-nums; margin-left: 8px; }
   .node .buttons { display: flex; gap: 6px; }
-  .node button { padding: 3px 9px; font-size: 0.8rem; }
+  .node button { min-width: 4.9em; padding: 3px 9px; font-size: 0.8rem; }
   .log { grid-column: 1 / -1; display: flex; gap: 2px; height: 16px; }
   .log span { flex: 0 1 15px; border-radius: 2px; border: 1.5px solid var(--c); }
   .log .durable { background: color-mix(in srgb, var(--c) 35%, transparent); }
@@ -187,7 +187,7 @@
 
 <script type="module">
 // The actions of crates/simulator's `Sim::act`, by number.
-const CRASH = 0, RESTART = 1, ISOLATE = 2, LINK = 3, MEND = 4, TRANSFER = 5, SNAPSHOT = 6, RATE = 7, LOSS = 8, JITTER = 9, CHAOS = 10;
+const CRASH = 0, RESTART = 1, ISOLATE = 2, LINK = 3, MEND = 4, TRANSFER = 5, SNAPSHOT = 6, RATE = 7, LOSS = 8, JITTER = 9, CHAOS = 10, REJOIN = 11;
 const STEP_MICROS = 5000;
 // A link is no longer than browsers and chat programs take.
 const MAX_SHARED_ACTIONS = 200;
@@ -345,12 +345,14 @@ function list(nodes) {
     const what = make("span", name, { className: "what" });
     const both = make("div", row, { className: "buttons" });
     const power = make("button", both, { onclick: () => toggle(id) });
-    const isolate = make("button", both, { textContent: "Isolate", onclick: () => act(ISOLATE, id) });
-    isolate.setAttribute("aria-label", `Cut node ${id} off from the others`);
+    const isolate = make("button", both, { onclick: () => act(isolated(id) ? REJOIN : ISOLATE, id) });
     const log = make("div", row, { className: "log", ariaHidden: "true" });
-    return { row, what, power, log };
+    return { row, what, power, isolate, log };
   });
 }
+
+// Whether every link of node `id` is cut.
+const isolated = (id) => state.cuts.filter((cut) => cut.includes(id)).length === run.nodes - 1;
 
 const toggle = (id) => act(node(id).role === "down" ? RESTART : CRASH, id);
 
@@ -361,11 +363,14 @@ function setText(element, value) {
 function render() {
   if (!state) return;
   state.nodes.forEach((n, i) => {
-    const { row, what, power, log } = rows[i], down = n.role === "down";
+    const { row, what, power, isolate, log } = rows[i], down = n.role === "down";
     row.className = `node ${n.id === state.leader ? "leading" : ""} ${down ? "down" : ""}`;
     setText(what, down ? "down" : `${n.role} · term ${n.term} · applied ${n.applied}`);
     setText(power, down ? "Start" : "Crash");
     power.setAttribute("aria-label", `${down ? "Start" : "Crash"} node ${n.id}`);
+    const alone = isolated(n.id);
+    setText(isolate, alone ? "Rejoin" : "Isolate");
+    isolate.setAttribute("aria-label", alone ? `Mend node ${n.id}'s links` : `Cut node ${n.id} off from the others`);
     while (log.childElementCount > n.log.length) log.lastChild.remove();
     while (log.childElementCount < n.log.length) log.append(document.createElement("span"));
     n.log.forEach(([index, term, durable], at) => {

@@ -76,7 +76,7 @@ fn clients_come_back_after_an_outage() {
 fn actions_that_make_no_sense_do_nothing() {
     let mut sim = Sim::new(1, 3);
     let before = sim.state();
-    for op in [0, 1, 2, 3, 11, u32::MAX] {
+    for op in [0, 1, 2, 3, 11, 12, u32::MAX] {
         for a in [0, 4, 256, u32::MAX] {
             sim.act(op, a, a);
         }
@@ -97,4 +97,16 @@ fn random_faults_leave_a_crashed_node_down() {
         sim.advance(100_000);
         assert!(sim.cluster.raft(NodeId(1)).is_none());
     }
+}
+
+/// A node that rejoins has its own links back, and no other's.
+#[test]
+fn a_node_rejoins_alone() {
+    let mut sim = Sim::new(1, 5);
+    sim.act(3, 4, 5);
+    sim.act(2, 1, 0);
+    assert!((2..=5).all(|other| sim.cluster.is_cut(NodeId(1), NodeId(other))));
+    sim.act(11, 1, 0);
+    assert!((2..=5).all(|other| !sim.cluster.is_cut(NodeId(1), NodeId(other))));
+    assert!(sim.cluster.is_cut(NodeId(4), NodeId(5)));
 }
