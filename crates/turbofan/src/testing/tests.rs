@@ -130,6 +130,34 @@ fn a_failover_loses_nothing_and_applies_nothing_twice() {
     assert_eq!(cluster.service(old).unwrap().messages, numbered(0, 20));
 }
 
+/// A message commits and is applied, but its leader crashes before the answer arrives: the new
+/// leader, on the same session, gives the client that answer, and the message isn't applied again.
+#[test]
+fn an_answer_lost_in_a_failover_is_replayed() {
+    let mut cluster = Cluster::new(3, |_| Tally::default());
+    let alice = cluster.connect(b"alice").unwrap();
+    assert!(cluster.run_until(Duration::from_secs(1), |c| c.session(alice).is_some()));
+    let session = cluster.session(alice);
+    cluster.events(alice);
+    let old = cluster.leader().unwrap();
+    cluster.send(alice, *b"order").unwrap();
+    // The leader applies only what's committed: its answer is on its way, and goes with it.
+    assert!(cluster.run_until(Duration::from_secs(1), |c| c.service(old).unwrap().messages.len() == 1));
+    cluster.crash(old);
+    assert!(cluster.run_until(Duration::from_secs(2), |c| c.leader().is_some_and(|l| l != old)));
+    assert_eq!(cluster.client(alice).unacked(), 1, "the client can't tell it was applied");
+    assert!(answers(&cluster.events(alice)).is_empty(), "nor has its answer");
+
+    let answered = |c: &Cluster<Tally>| c.peek_events(alice).any(|e| matches!(e, Event::Message(_)));
+    assert!(cluster.run_until(Duration::from_secs(2), answered));
+    assert_eq!(cluster.session(alice), session);
+    assert_eq!(cluster.client(alice).unacked(), 0);
+    // Long enough for a second answer, or a second application, to show.
+    cluster.run_for(100 * MS);
+    assert_eq!(answers(&cluster.events(alice)), ["1"]);
+    assert!(applied_everywhere(&cluster, 1));
+}
+
 /// Nodes snapshot by themselves at entries spread apart, not all at one, and each at its own again
 /// after an operator's snapshot, at one entry on them all.
 #[test]
