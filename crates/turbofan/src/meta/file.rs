@@ -59,6 +59,12 @@ impl MetaFile {
         Ok(latest(&File::open(path)?)?.map(|(_, meta)| meta))
     }
 
+    /// Makes the next save fail: its write, or, with `sync`, its sync, as `Log::fail_syncs`.
+    #[cfg(test)]
+    pub(crate) fn fail_saves(&mut self, sync: bool) {
+        self.file = OpenOptions::new().read(true).write(sync).open("/dev/null").unwrap();
+    }
+
     /// Makes `meta` durable.
     ///
     /// # Errors

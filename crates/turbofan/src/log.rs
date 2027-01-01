@@ -265,6 +265,20 @@ impl Log {
         Ok(log)
     }
 
+    /// Makes the next write fail, as a disk gone read-only does.
+    #[cfg(test)]
+    pub(crate) fn fail_writes(&mut self) {
+        self.file = File::open(segment_path(&self.dir, *self.segments.last().expect("never empty"))).unwrap();
+    }
+
+    /// Makes the next sync fail, what's written before it lost: `/dev/null` takes writes, but
+    /// can't be synced. Flushes of its own, for the failure not to reach other tests' logs.
+    #[cfg(test)]
+    pub(crate) fn fail_syncs(&mut self) {
+        self.file = OpenOptions::new().write(true).open("/dev/null").unwrap();
+        self.flush = DriveFlush::alone();
+    }
+
     /// Whether a damaged tail was truncated, which may have held records this node acknowledged,
     /// and the log hasn't been [trusted](Log::trust) since.
     #[must_use]

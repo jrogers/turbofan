@@ -1225,6 +1225,33 @@ fn a_member_older_than_the_cluster_runs_is_not_added() {
     assert_eq!(ids(rafts[0].members()), [1, 2, 3]);
 }
 
+/// A learner restarted on older code than the cluster runs, though it has the whole log, isn't made
+/// a voter: a quorum may then have to count it. Back on the new code, it is.
+#[test]
+fn a_learner_older_than_the_cluster_runs_is_not_made_a_voter() {
+    let mut rafts = with_learner();
+    let all = [1, 2, 3];
+    for raft in &mut rafts {
+        raft.advertise(1, 1);
+    }
+    elect(&mut rafts, &all, 1, 1000 * MS);
+    rafts[0].propose(b"x");
+    let sends = flush(&mut rafts[0]);
+    deliver(&mut rafts, &all, 1, sends, 1000 * MS);
+    rafts[0].require(1, 1);
+
+    for (versions, voter) in [((0, 1), false), ((1, 0), false), ((1, 1), true)] {
+        rafts[2].advertise(versions.0, versions.1);
+        heartbeat(&mut rafts, &all, 1);
+        assert_eq!(rafts[2].last_index(), rafts[0].last_index(), "caught up");
+        assert!(rafts[0].set_role(NodeId(3), false));
+        heartbeat(&mut rafts, &all, 1);
+        heartbeat(&mut rafts, &all, 1);
+        assert!(!rafts[0].changing_members(), "made, or dropped");
+        assert_eq!(roles(&rafts[0]), [(1, false), (2, false), (3, !voter)], "{versions:?}");
+    }
+}
+
 /// Nodes 1 and 2 vote; 3 is a learner.
 fn with_learner() -> Vec<Raft> {
     let config = |id| {

@@ -26,6 +26,12 @@ impl DriveFlush {
         Ok(Self)
     }
 
+    /// As [`DriveFlush::for_dir`]: nothing is shared.
+    #[cfg(test)]
+    pub(crate) fn alone() -> Self {
+        Self
+    }
+
     /// Makes `file`'s writes durable.
     pub(crate) fn sync_data(&self, file: &File) -> io::Result<()> {
         file.sync_data()
@@ -56,6 +62,12 @@ mod apple {
             let dev = std::fs::metadata(dir)?.dev();
             let mut drives = DRIVES.lock().unwrap_or_else(PoisonError::into_inner);
             Ok(Self(drives.entry(dev).or_default().clone()))
+        }
+
+        /// Flushes shared with no other log.
+        #[cfg(test)]
+        pub(crate) fn alone() -> Self {
+            Self(Arc::default())
         }
 
         /// Makes `file`'s writes durable: on the drive by `fsync`, then through its cache by a
@@ -136,7 +148,7 @@ mod apple {
             assert!(Arc::ptr_eq(&shared.0, &DriveFlush::for_dir(dir.path()).unwrap().0), "one per drive");
             // A drive's flushes of its own: the registry's are shared with the other tests' logs,
             // which may be flushing when this counts them.
-            let flush = DriveFlush(Arc::new(Drive::default()));
+            let flush = DriveFlush::alone();
             let threads = 16;
             std::thread::scope(|scope| {
                 for n in 0..threads {
@@ -155,6 +167,35 @@ mod apple {
             let state = flush.0.state.lock().unwrap();
             assert!(state.started <= threads * 4);
             assert!(!state.running && state.finished == state.started);
+        }
+
+        /// A drive flush that fails is an error for every sync that waited for it, not only the one
+        /// that issued it; and the next, its own flush good, succeeds.
+        #[test]
+        fn a_drive_flush_failing_fails_every_sync_waiting() {
+            let flush = DriveFlush::alone();
+            // One running, so both syncs below wait, for the one after it.
+            {
+                let mut state = flush.0.state.lock().unwrap();
+                (state.started, state.running) = (1, true);
+            }
+            std::thread::scope(|scope| {
+                let syncs = [(); 2].map(|()| {
+                    // Synced as a file is, but it has no drive to flush.
+                    scope.spawn(|| flush.0.flush(&File::options().write(true).open("/dev/null").unwrap()))
+                });
+                // For both to be waiting: one that isn't yet issues a flush of its own, which fails too.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                {
+                    let mut state = flush.0.state.lock().unwrap();
+                    (state.finished, state.succeeded, state.running) = (1, 1, false);
+                }
+                flush.0.finished.notify_all();
+                for sync in syncs {
+                    assert!(sync.join().unwrap().is_err(), "told of the failure");
+                }
+            });
+            flush.sync_data(&tempfile::tempfile().unwrap()).unwrap();
         }
     }
 }

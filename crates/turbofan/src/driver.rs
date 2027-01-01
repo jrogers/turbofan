@@ -2190,10 +2190,10 @@ mod tests {
         assert!(start().is_empty());
     }
 
-    /// The core of node 1 of three, its files in `dir`, dialling no one, and its queue.
-    fn core(dir: &Path) -> (Core<Nothing>, mpsc::Receiver<Input>) {
+    /// The core of node 1 of `members`, its files in `dir`, dialling no one, and its queue.
+    fn core(dir: &Path, members: u8) -> (Core<Nothing>, mpsc::Receiver<Input>) {
         let unused = "127.0.0.1:1".parse().unwrap();
-        let members = (1..=3).map(|id| Member::new(NodeId(id), "", "", "")).collect();
+        let members = (1..=members).map(|id| Member::new(NodeId(id), "", "", "")).collect();
         let mut node = node::Config::new(NodeId(1), members);
         (node.raft.election_timeout, node.raft.heartbeat) = (Duration::from_millis(100), Duration::from_millis(20));
         let config = Config::new(node, 1, dir, Vec::new(), unused, unused);
@@ -2225,13 +2225,187 @@ mod tests {
         (core, rx)
     }
 
+    /// Carries out what `core`'s node has to do until there's nothing left, its disk working.
+    async fn settle(core: &mut Core<Nothing>) {
+        loop {
+            core.flush();
+            let written = match core.writing.take() {
+                Some(writing) => writing.await.unwrap(),
+                None => match core.written_inline.take() {
+                    Some(written) => written,
+                    None => return,
+                },
+            };
+            core.written(written).unwrap();
+        }
+    }
+
+    /// Runs `core` on `input` until it sends a frame, to node 2 or connection 1, that `is_answer`,
+    /// or stops: how it stopped, and whether it sent one.
+    async fn answers(
+        mut core: Core<Nothing>,
+        rx: mpsc::Receiver<Input>,
+        input: Input,
+        is_answer: fn(&wire::Decoded<'_>) -> bool,
+    ) -> (io::Result<()>, bool) {
+        let (to_peer, mut peer_sent) = mpsc::channel(MAX_QUEUED_FRAMES);
+        let idle = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        core.peers.insert(NodeId(2), (String::new(), to_peer, idle));
+        let (to_client, mut client_sent) = mpsc::channel(MAX_QUEUED_FRAMES);
+        core.conns.insert(1, to_client);
+        core.inputs.try_send(input).unwrap();
+        let (_clients, client_rx) = mpsc::channel(1);
+
+        let answered = |frames: &[u8]| {
+            let mut rest = frames;
+            while let Some((message, used)) = codec::decode_frame(rest).unwrap() {
+                if is_answer(&message) {
+                    return true;
+                }
+                rest = &rest[used..];
+            }
+            false
+        };
+        let mut seen = false;
+        let stop = async {
+            while !seen {
+                seen = tokio::select! {
+                    Some(frame) = peer_sent.recv() => answered(&frame),
+                    Some(frames) = client_sent.recv() => answered(&frames),
+                };
+            }
+        };
+        let run = core.run(rx, client_rx, stop, Duration::ZERO);
+        let stopped = tokio::time::timeout(Duration::from_secs(10), run).await.expect("answers, or stops");
+        // What it sent as it stopped.
+        while let Ok(frame) = peer_sent.try_recv() {
+            seen |= answered(&frame);
+        }
+        while let Ok(frames) = client_sent.try_recv() {
+            seen |= answered(&frames);
+        }
+        (stopped, seen)
+    }
+
+    fn frame(message: &impl turbofan_sbe::Encode) -> Vec<u8> {
+        let mut frame = Vec::new();
+        codec::encode_frame(message, &mut frame).unwrap();
+        frame
+    }
+
+    /// A follower whose disk fails to write or sync an append, or a vote, stops with the error,
+    /// and never acknowledges the append or casts the vote. Started again, its disk working, it has
+    /// what it acknowledged before and nothing of what failed, and answers the same request.
+    #[tokio::test]
+    async fn a_follower_whose_disk_fails_promises_nothing_and_stops() {
+        let append = |index| {
+            let entries = records(1, index..=index);
+            let append = wire::AppendEntries {
+                term: 1,
+                leader: 2,
+                prev_index: index - 1,
+                prev_term: u64::from(index > 1),
+                commit: 0,
+                count: 1,
+                last_index: index,
+                read_round: 0,
+                entries: &entries,
+            };
+            Input::Peer(NodeId(2), vec![frame(&append)])
+        };
+        // A handover's: granted though it has just heard from a leader.
+        let vote = || {
+            let (term, candidate, last_index, last_term) = (2, 2, 1, 1);
+            let ask = wire::RequestVote { term, candidate, last_index, last_term, pre_vote: 0, round: 0, handover: 1 };
+            Input::Peer(NodeId(2), vec![frame(&ask)])
+        };
+        let acked =
+            |m: &wire::Decoded<'_>| matches!(m, wire::Decoded::AppendAck(m) if m.success() == 1 && m.index() == 2);
+        let voted =
+            |m: &wire::Decoded<'_>| matches!(m, wire::Decoded::Vote(m) if m.granted() == 1 && m.pre_vote() == 0);
+        type Case<'a> = (&'a str, fn(&mut Storage), Fsync, &'a dyn Fn() -> Input, fn(&wire::Decoded<'_>) -> bool);
+        let second = || append(2);
+        let cases: [Case<'_>; 5] = [
+            ("append's write", |s| s.log.fail_writes(), Fsync::EachBatch, &second, acked),
+            // Written on the node's task.
+            ("append's write, inline", |s| s.log.fail_writes(), Fsync::Never, &second, acked),
+            ("append's sync", |s| s.log.fail_syncs(), Fsync::EachBatch, &second, acked),
+            ("vote's write", |s| s.meta.fail_saves(false), Fsync::EachBatch, &vote, voted),
+            ("vote's sync", |s| s.meta.fail_saves(true), Fsync::EachBatch, &vote, voted),
+        ];
+        for (what, fail, fsync, input, is_answer) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut first, rx) = core(dir.path(), 3);
+            first.handle(append(1)).unwrap();
+            settle(&mut first).await;
+            first.fsync = fsync;
+            fail(first.storage.as_mut().expect("nothing being written"));
+            let (stopped, answered) = answers(first, rx, input(), is_answer).await;
+            assert!(stopped.is_err(), "{what} failed, and it went on");
+            assert!(!answered, "{what} failed, and it answered");
+
+            let (again, rx) = core(dir.path(), 3);
+            assert_eq!(again.node.raft().last_index(), 1, "{what}: what it acknowledged, and no more");
+            assert_eq!(again.node.raft().term(), 1, "{what}");
+            let (stopped, answered) = answers(again, rx, input(), is_answer).await;
+            assert!(stopped.is_ok(), "{what}, started again: {stopped:?}");
+            assert!(answered, "{what}: answered, its disk working");
+        }
+    }
+
+    /// A node alone in its cluster whose disk fails stops with the error, telling no client its
+    /// session opened, nor an operator a snapshot was taken; started again, its disk working, it
+    /// does as asked.
+    #[tokio::test]
+    async fn a_lone_leader_whose_disk_fails_answers_no_one_and_stops() {
+        let connect = || Input::Client(1, vec![frame(&wire::Connect { credentials: b"" })]);
+        let snapshot = || Input::Admin(1, vec![frame(&wire::SnapshotRequest { request_id: 1 })]);
+        type Case<'a> = (&'a str, fn(&mut Core<Nothing>), &'a dyn Fn() -> Input, fn(&wire::Decoded<'_>) -> bool);
+        let cases: [Case<'_>; 3] = [
+            (
+                "log's write",
+                |c| c.storage.as_mut().unwrap().log.fail_writes(),
+                &connect,
+                |m| matches!(m, wire::Decoded::Opened(_)),
+            ),
+            (
+                "log's sync",
+                |c| c.storage.as_mut().unwrap().log.fail_syncs(),
+                &connect,
+                |m| matches!(m, wire::Decoded::Opened(_)),
+            ),
+            (
+                "snapshot's save",
+                |c| std::fs::remove_dir_all(&c.snapshots).unwrap(),
+                &snapshot,
+                |m| matches!(m, wire::Decoded::SnapshotTaken(_)),
+            ),
+        ];
+        for (what, fail, input, is_answer) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            for fails in [true, false] {
+                let (mut core, rx) = core(dir.path(), 1);
+                let due = core.node.next_deadline();
+                core.node.on_tick(due);
+                settle(&mut core).await;
+                assert_eq!(core.node.raft().role(), Role::Leader);
+                if fails {
+                    fail(&mut core);
+                }
+                let (stopped, answered) = answers(core, rx, input(), is_answer).await;
+                assert_eq!(stopped.is_err(), fails, "{what}: {stopped:?}");
+                assert_eq!(answered, !fails, "{what}");
+            }
+        }
+    }
+
     /// A leader held up for longer than an election timeout, a follower's ack queued meanwhile,
     /// still leads: it takes the ack before it checks it has a quorum. With none queued, it
     /// stands down.
     #[tokio::test]
     async fn a_leader_held_up_takes_the_acks_queued_before_it_ticks() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut rx) = core(dir.path());
+        let (mut core, mut rx) = core(dir.path(), 3);
         let from_2 = |message: &dyn Fn(&mut Vec<u8>)| {
             let mut frame = Vec::new();
             message(&mut frame);
