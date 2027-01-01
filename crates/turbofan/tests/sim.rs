@@ -13,7 +13,10 @@
 //! does, batches taken while one is written queued behind it and written together, and inputs
 //! handled meanwhile; slow disks, what waits for a write late; disks whose writes and syncs fail, as
 //! a full one's do, for up to a second, the node stopping at each and started again, its write made
-//! in part, or whole but not synced, or its snapshot unsaved; and log records and snapshot files
+//! in part, or whole but not synced, or its snapshot unsaved; what a process killed, or whose sync
+//! failed, left in the page cache alone, which a power loss would take: a node started again must
+//! make all it reads of its log and meta durable before it relies on it, and by writing it again,
+//! as after a failed sync the disk's older bytes may come back once it's read; and log records and snapshot files
 //! rotting on disk; nodes paused, as a long garbage collection or a stalled VM pauses a process, the
 //! leader often, then resumed to everything that reached them meanwhile, a leader by then perhaps
 //! replaced without knowing it, its clock jumped, or with clients asking it, one of which has
@@ -89,7 +92,7 @@ use turbofan::client::{self, Client};
 use turbofan::codec::{self, Record};
 use turbofan::driver::Slewed;
 use turbofan::log::{DirChange, Log, MAX_SEGMENT_BYTES, filler, is_filler};
-use turbofan::meta::{Meta, MetaFile};
+use turbofan::meta::{Meta, MetaFile, OnDisk};
 use turbofan::node::{self, ConnId, Node, SaveSnapshot};
 use turbofan::pipeline::{Batch, Pipeline};
 use turbofan::raft::{Entries, MAX_MEMBERS, MAX_READ_BYTES, Member, NodeId, Persist, Role, Snapshot, SnapshotRead};
@@ -180,6 +183,9 @@ fn simulate() {
         assert!(covered.writes_cut_short > 0, "no append failed partway");
         assert!(covered.syncs_failed > 0, "no sync failed");
         assert!(covered.snapshots_failed > 0, "no snapshot failed to save");
+        assert!(covered.unsynced_metas > 0, "no node started again on a term it hadn't synced");
+        assert!(covered.unsynced_dirs > 0, "no node started again on a log's directory it hadn't synced");
+        assert!(covered.evicted > 0, "no node started again on records a failed sync left");
         assert!(covered.failed_again > 0, "no node met a full disk again");
         assert!(covered.client_closes > 0, "no client closed its session");
         assert!(covered.service_closes > 0, "the service closed no session");
@@ -242,6 +248,11 @@ struct Coverage {
     writes_cut_short: u64,
     syncs_failed: u64,
     snapshots_failed: u64,
+    /// Saves of the meta written but not synced, and logs opened with changes to their directory
+    /// that weren't, or records a failed sync left in the page cache.
+    unsynced_metas: u64,
+    unsynced_dirs: u64,
+    evicted: u64,
     /// Nodes that, started again, failed again on the same full disk.
     failed_again: u64,
     /// Sessions closed by their clients, by the service, and timed out; and of those closed,
@@ -282,6 +293,9 @@ impl Coverage {
         self.writes_cut_short += other.writes_cut_short;
         self.syncs_failed += other.syncs_failed;
         self.snapshots_failed += other.snapshots_failed;
+        self.unsynced_metas += other.unsynced_metas;
+        self.unsynced_dirs += other.unsynced_dirs;
+        self.evicted += other.evicted;
         self.failed_again += other.failed_again;
         self.client_closes += other.client_closes;
         self.service_closes += other.service_closes;
@@ -674,8 +688,13 @@ struct Disk {
     first: u64,
     /// The records from `first`.
     log: Vec<Vec<u8>>,
-    /// The changes to the log's directory not yet synced when the power was lost.
+    /// The changes to the log's directory not yet synced when the power was lost, or the process
+    /// was killed.
     unsynced: Vec<DirChange>,
+    /// What the disk has of the meta file, as the last save synced, or opening it, left it.
+    meta_on_disk: OnDisk,
+    /// The log's last sync failed: the OS takes the records since [`Disk::synced_end`] for written.
+    sync_failed: bool,
     /// The log's records before this index are synced: no power loss may take them.
     synced_end: u64,
 }
@@ -698,6 +717,8 @@ impl Disk {
             first: 1,
             log: Vec::new(),
             unsynced: Vec::new(),
+            meta_on_disk: [0; _],
+            sync_failed: false,
             synced_end: 1,
         }
     }
@@ -711,7 +732,9 @@ impl Disk {
             std::fs::rename(&path, snapshots.path().join(path.file_name().unwrap())).unwrap();
         }
         let (snapshot, _) = snapshot::load(snapshots.path()).unwrap().expect("restored");
-        let (_, meta) = MetaFile::open_simulated(&dir.path().join("meta")).unwrap();
+        // Synced, by the driver.
+        let meta_on_disk = meta_bytes(dir.path());
+        let (_, meta) = MetaFile::open_simulated(&dir.path().join("meta"), meta_on_disk).unwrap();
         Self {
             rot_doubt: false,
             torn: false,
@@ -726,6 +749,8 @@ impl Disk {
             first: 1,
             log: Vec::new(),
             unsynced: Vec::new(),
+            meta_on_disk,
+            sync_failed: false,
             synced_end: 1,
         }
     }
@@ -734,13 +759,22 @@ impl Disk {
     /// open. Returns the log's records, and whether it cut away whole records after a rotten one;
     /// or the error that stops the node: damage.
     fn open(&mut self, window: usize) -> io::Result<(Entries, bool)> {
-        self.files = None;
+        self.close();
         let (mut entries, mut recovered) = (Entries::default(), Vec::new());
         let doubted = self.dir.path().join("log/doubt").exists();
-        let log = Log::open_simulated(&self.dir.path().join("log"), self.segment_bytes, |record| {
+        let evicted = self.evicted();
+        let last = self.first + self.log.len() as u64 - 1;
+        let unsynced = std::mem::take(&mut self.unsynced);
+        let log = Log::open_simulated(&self.dir.path().join("log"), self.segment_bytes, unsynced, |record| {
             entries.recover(record, window);
             record.encode_into(&mut recovered);
+            if record.index == last
+                && let Some((path, bytes)) = &evicted
+            {
+                std::fs::write(path, bytes).unwrap();
+            }
         })?;
+        self.sync_failed = false;
         // The filler ahead of the records, which a crash leaves, isn't damage.
         let damaged = std::mem::take(&mut self.torn) || self.rotten_record.is_some();
         assert!(doubted || damaged || !log.in_doubt(), "a log neither torn nor rotten doubts itself");
@@ -755,7 +789,11 @@ impl Disk {
         }
         assert!(recovered == self.log.concat(), "the log recovers what was written");
         assert_eq!(log.next_index(), self.first + self.log.len() as u64);
-        // Opening syncs what it keeps.
+        assert!(log.is_synced(), "a power loss may take some of the log the node goes on from");
+        let (end, path) = self.end();
+        let (written, (segment, _)) = (std::fs::read(&path).unwrap(), self.segments().pop().unwrap());
+        let records = self.log[usize::try_from(segment - self.first).unwrap()..].concat();
+        assert!(written[..end.min(written.len())] == records, "the log it goes on from is written again");
         self.synced_end = log.next_index();
         // As the driver does: a log that ends before the snapshot, or disagrees with it, goes on
         // from it.
@@ -764,10 +802,51 @@ impl Disk {
         if log.resume(snapshot, &mut entries)? {
             (self.log, self.first) = (Vec::new(), snapshot.expect("reset to follow it").0 + 1);
         }
-        let (meta_file, meta) = MetaFile::open_simulated(&self.dir.path().join("meta"))?;
+        let (meta_file, meta) = MetaFile::open_simulated(&self.dir.path().join("meta"), self.meta_on_disk)?;
         assert_eq!(meta, self.meta, "the meta recovers what was written");
+        self.meta_on_disk = meta_file.on_disk().expect("simulated");
+        assert!(
+            self.meta_on_disk == meta_bytes(self.dir.path()),
+            "a power loss may take the term and vote the node goes on from"
+        );
         self.files = Some((log, meta_file));
         Ok((entries, cut))
+    }
+
+    /// Closes the log and meta, as the process ends, keeping the changes to the log's directory it
+    /// hadn't synced.
+    fn close(&mut self) {
+        if let Some((log, _)) = self.files.take() {
+            self.unsynced.extend_from_slice(log.unsynced());
+        }
+    }
+
+    /// The log's last segment and its bytes on the disk, without the records a failed sync left
+    /// in the page cache: what it reads as once the OS lets go of them. None if there are none.
+    /// Not with a record rotten, which the records expected of the log go by.
+    fn evicted(&self) -> Option<(std::path::PathBuf, Vec<u8>)> {
+        let next = self.first + self.log.len() as u64;
+        if !self.sync_failed || self.rotten_record.is_some() || self.synced_end >= next {
+            return None;
+        }
+        let (segment, path) = self.segments().pop()?;
+        // The segments before it were synced as they were closed.
+        let kept = self.synced_end.clamp(segment, next);
+        let at = |index: u64| usize::try_from(index - self.first).unwrap();
+        let synced: usize = self.log[at(segment)..at(kept)].iter().map(Vec::len).sum();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let len = bytes.len() - synced;
+        bytes[synced..].copy_from_slice(filler(synced, len));
+        Some((path, bytes))
+    }
+
+    /// As [`Disk::apply`], but of a save of the meta written and not synced: the process was killed
+    /// between, or the sync failed.
+    fn apply_unsynced(&mut self, op: &Persist) -> io::Result<()> {
+        let on_disk = self.meta_on_disk;
+        self.apply(op)?;
+        self.meta_on_disk = on_disk;
+        Ok(())
     }
 
     fn apply(&mut self, op: &Persist) -> io::Result<()> {
@@ -776,6 +855,7 @@ impl Disk {
             Persist::Meta(meta) => {
                 meta_file.save(*meta)?;
                 self.meta = *meta;
+                self.meta_on_disk = meta_file.on_disk().expect("simulated");
             }
             Persist::Append(records) => {
                 log.append(records)?;
@@ -897,7 +977,7 @@ impl Disk {
         let bytes: Vec<u8> = records[..whole].iter().copied().flat_map(encode).collect();
         log.append(&bytes).unwrap();
         self.log.extend(records[..whole].iter().copied().map(encode));
-        self.files = None;
+        self.close();
         let (end, path) = self.end();
         if !rng.one_in(3) {
             std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(end as u64).unwrap();
@@ -959,9 +1039,7 @@ impl Disk {
     /// directory it hadn't synced.
     fn lose_power(&mut self) {
         self.torn = true;
-        if let Some((log, _)) = self.files.take() {
-            self.unsynced.extend_from_slice(log.unsynced());
-        }
+        self.close();
     }
 
     /// Undoes, latest first, each change to the log's directory that the power was lost before
@@ -1118,6 +1196,14 @@ impl Disk {
 fn encode(record: Record<'_>) -> Vec<u8> {
     let mut bytes = Vec::new();
     record.encode_into(&mut bytes);
+    bytes
+}
+
+/// The meta file's bytes in `dir`, as a process reads them: zeros where it's not been written.
+fn meta_bytes(dir: &std::path::Path) -> OnDisk {
+    let written = std::fs::read(dir.join("meta")).unwrap();
+    let mut bytes: OnDisk = [0; _];
+    bytes[..written.len()].copy_from_slice(&written);
     bytes
 }
 
@@ -1885,7 +1971,15 @@ impl Sim {
         // Damaged, nothing after reaches it: a restart finds that.
         let written = ops[..whole].iter().all(|op| disk.apply(op).is_ok());
         match ops.get(whole) {
-            None => self.covered.syncs_failed += 1,
+            None => {
+                disk.sync_failed = written;
+                self.covered.syncs_failed += 1;
+            }
+            // Written, and not synced.
+            Some(op @ Persist::Meta(_)) if written => {
+                disk.apply_unsynced(op).unwrap();
+                self.covered.unsynced_metas += 1;
+            }
             Some(Persist::Append(records)) if written => {
                 let all: Vec<Record<'_>> = codec::records(records).map(Result::unwrap).collect();
                 let some = usize::try_from(self.rng.below(all.len() as u64)).unwrap();
@@ -2752,9 +2846,12 @@ impl Sim {
         } else if !ops.is_empty() {
             let made = usize::try_from(self.rng.below(ops.len() as u64 + 1)).unwrap();
             let disk = &mut self.nodes.get_mut(&id).unwrap().disk;
-            for op in &ops[..made] {
+            for (i, op) in ops[..made].iter().enumerate() {
+                // Killed as it saved its term and vote, it may not have synced them.
+                let killed = i + 1 == made && matches!(op, Persist::Meta(_)) && self.rng.one_in(2);
+                self.covered.unsynced_metas += u64::from(killed);
                 // The disk is damaged, and nothing after reaches it: a restart finds that.
-                if disk.apply(op).is_err() {
+                if if killed { disk.apply_unsynced(op) } else { disk.apply(op) }.is_err() {
                     break;
                 }
             }
@@ -2974,6 +3071,10 @@ impl Sim {
         // Covers a client's messages in flight, each with its response and some a timer's.
         config.egress_ring_entries = 2 * client::MAX_UNACKED;
         config.protocol = u32::from(sim_node.upgraded);
+        let disk = &mut sim_node.disk;
+        disk.close();
+        self.covered.unsynced_dirs += u64::from(!disk.unsynced.is_empty());
+        self.covered.evicted += u64::from(disk.evicted().is_some());
         // Its log or snapshot is damaged: it refuses to start.
         let log = match sim_node.disk.open(self.window) {
             Ok((log, cut)) => {

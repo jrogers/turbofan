@@ -17,9 +17,13 @@ const SLOT: usize = 32;
 pub struct MetaFile {
     file: File,
     generation: u64,
-    /// Saves are synced: unless simulated.
-    sync: bool,
+    /// Simulated, what the disk has of the file, which saves would have synced: they aren't.
+    on_disk: Option<OnDisk>,
 }
+
+/// A simulated [`MetaFile`]'s bytes on the disk, zeros before they're written: what a power loss
+/// leaves of it.
+pub type OnDisk = [u8; 2 * SLOT];
 
 impl MetaFile {
     /// Opens or creates `path`, returning it and the meta it holds (the default for a new file),
@@ -29,31 +33,38 @@ impl MetaFile {
     ///
     /// If the file can't be opened, read, written or synced.
     pub fn open(path: &Path) -> io::Result<(Self, Meta)> {
-        Self::open_with(path, true)
+        Self::open_with(path, None)
     }
 
-    /// [`MetaFile::open`], for a simulation, whose crashes are modelled: saves aren't synced.
+    /// [`MetaFile::open`], for a simulation, whose crashes are modelled: saves aren't synced, but
+    /// what the disk would have of them is kept ([`MetaFile::on_disk`]), from `on_disk`.
     ///
     /// # Errors
     ///
     /// As [`MetaFile::open`].
-    pub fn open_simulated(path: &Path) -> io::Result<(Self, Meta)> {
-        Self::open_with(path, false)
+    pub fn open_simulated(path: &Path, on_disk: OnDisk) -> io::Result<(Self, Meta)> {
+        Self::open_with(path, Some(on_disk))
     }
 
-    fn open_with(path: &Path, sync: bool) -> io::Result<(Self, Meta)> {
+    /// What the disk has of the file, simulated: else `None`.
+    #[must_use]
+    pub fn on_disk(&self) -> Option<OnDisk> {
+        self.on_disk
+    }
+
+    fn open_with(path: &Path, on_disk: Option<OnDisk>) -> io::Result<(Self, Meta)> {
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
-        if sync {
+        if on_disk.is_none() {
             // Else a new file's entry may be lost with power, and its synced vote with it.
             crate::log::sync_dir(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
         }
         let Some((generation, meta)) = latest(&file)? else {
-            return Ok((Self { file, generation: 0, sync }, Meta::default()));
+            return Ok((Self { file, generation: 0, on_disk }, Meta::default()));
         };
         // Saved again where it is, as the same bytes, so that it's durable: a node killed between a
         // save's write and its sync, or whose sync failed, left it in the page cache alone. The
         // node would repeat its vote unsaved, then lose it with the power and vote for another.
-        let mut file = Self { file, generation: generation - 1, sync };
+        let mut file = Self { file, generation: generation - 1, on_disk };
         file.save(meta)?;
         Ok((file, meta))
     }
@@ -86,10 +97,12 @@ impl MetaFile {
         slot[16..24].copy_from_slice(&meta.vote.map_or(0, |v| u64::from(v.0) + 1).to_le_bytes());
         let sum = checksum(&slot[..24]);
         slot[24..].copy_from_slice(&sum.to_le_bytes());
-        let at = if generation.is_multiple_of(2) { 0 } else { crate::widen(SLOT) };
-        self.file.write_all_at(&slot, at)?;
-        if self.sync {
-            self.file.sync_data()?;
+        let at = if generation.is_multiple_of(2) { 0 } else { SLOT };
+        self.file.write_all_at(&slot, crate::widen(at))?;
+        match &mut self.on_disk {
+            None => self.file.sync_data()?,
+            // Only what's written: a sync wouldn't write what a failed one left.
+            Some(on_disk) => on_disk[at..at + SLOT].copy_from_slice(&slot),
         }
         self.generation = generation;
         Ok(())

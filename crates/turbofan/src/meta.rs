@@ -9,7 +9,7 @@ use crate::raft::NodeId;
 #[cfg(not(target_family = "wasm"))]
 mod file;
 #[cfg(not(target_family = "wasm"))]
-pub use file::MetaFile;
+pub use file::{MetaFile, OnDisk};
 
 /// A node's durable Raft state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -1742,7 +1742,7 @@ mod tests {
             let snapshots = dir.path().join("snapshots");
             drop(Storage::open(dir.path(), Fsync::Never, usize::MAX).unwrap());
             // A segment a record.
-            let mut log = Log::open_simulated(&dir.path().join("log"), 1, |_| {}).unwrap();
+            let mut log = Log::open_simulated(&dir.path().join("log"), 1, Vec::new(), |_| {}).unwrap();
             log.append(&records(1, 1..=5)).unwrap();
             drop(log);
             let save = |dir: &Path, index| {

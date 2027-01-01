@@ -184,7 +184,7 @@ impl Log {
     ///
     /// If the directory is locked by another process, or can't be read or truncated.
     pub fn open(dir: &Path, fsync: Fsync, each: impl FnMut(Record<'_>)) -> io::Result<Self> {
-        let mut log = Self::open_with(dir, MAX_SEGMENT_BYTES, fsync == Fsync::EachBatch, each)?;
+        let mut log = Self::open_with(dir, MAX_SEGMENT_BYTES, fsync == Fsync::EachBatch, None, each)?;
         if fsync == Fsync::Never {
             log.flush_behind = Some(flusher()?);
         }
@@ -192,15 +192,20 @@ impl Log {
     }
 
     /// [`Log::open`], for a simulation, whose crashes are modelled: segments close once they
-    /// hold `segment_bytes`, small so that many roll and compact, and nothing is synced, but the
-    /// changes to the directory since it would have been are kept: [`Log::unsynced`].
+    /// hold `segment_bytes`, small so that many roll and compact, and nothing is synced, but what
+    /// it would have been is kept: [`Log::is_synced`], and the changes to the directory since it
+    /// was, [`Log::unsynced`], `unsynced` those of the process before, killed.
     ///
     /// # Errors
     ///
     /// As [`Log::open`].
-    pub fn open_simulated(dir: &Path, segment_bytes: u64, each: impl FnMut(Record<'_>)) -> io::Result<Self> {
-        let mut log = Self::open_with(dir, segment_bytes, false, each)?;
-        log.changes = Some(Vec::new());
+    pub fn open_simulated(
+        dir: &Path,
+        segment_bytes: u64,
+        unsynced: Vec<DirChange>,
+        each: impl FnMut(Record<'_>),
+    ) -> io::Result<Self> {
+        let mut log = Self::open_with(dir, segment_bytes, false, Some(unsynced), each)?;
         // As a synced log is, but several times a segment, however small.
         log.fill_bytes = FILL_BYTES.min(usize::try_from(segment_bytes / 4).unwrap_or(usize::MAX));
         Ok(log)
@@ -213,7 +218,19 @@ impl Log {
         self.changes.as_deref().unwrap_or_default()
     }
 
-    fn open_with(dir: &Path, segment_bytes: u64, sync: bool, each: impl FnMut(Record<'_>)) -> io::Result<Self> {
+    /// Whether everything in the log is durable, or, simulated, would be.
+    #[must_use]
+    pub fn is_synced(&self) -> bool {
+        !self.data_dirty && !self.dir_dirty && self.unsynced().is_empty()
+    }
+
+    fn open_with(
+        dir: &Path,
+        segment_bytes: u64,
+        sync: bool,
+        changes: Option<Vec<DirChange>>,
+        each: impl FnMut(Record<'_>),
+    ) -> io::Result<Self> {
         if sync {
             create_dir_durably(dir)?
         } else {
@@ -235,19 +252,11 @@ impl Log {
         if let Some(damage) = damage {
             cut_segments(dir, &mut segments, kept, &damage, sync)?;
         }
-        let mut file = OpenOptions::new().write(true).open(segment_path(dir, segments[kept - 1]))?;
+        let file = OpenOptions::new().write(true).open(segment_path(dir, segments[kept - 1]))?;
         // Drops the damage and what follows it, or what a crash left: a write cut off, and filler.
         file.set_len(file_len)?;
-        if sync {
-            // Written again, as the same bytes: after a failed sync, the OS may hold records that
-            // never reached the disk for written, so that syncing them again does nothing, and
-            // succeeds. Those checked, not the file's as it reads now, which may be the disk's.
-            // The segments before were synced before this one was begun.
-            file.write_all(&tail)?;
-            file.sync_all()?;
-            // A node killed before it synced a segment it had begun left its name unsynced.
-            sync_dir(dir)?;
-        }
+        // A log never synced needn't be here either.
+        let synced = sync || changes.is_some();
         let mut log = Self {
             dir: dir.into(),
             segments,
@@ -260,16 +269,37 @@ impl Log {
             flush: DriveFlush::for_dir(dir)?,
             doubt,
             next_index,
-            data_dirty: false,
-            dir_dirty: false,
-            changes: None,
+            data_dirty: synced,
+            dir_dirty: synced,
+            changes,
             cursor: None,
             flush_behind: None,
             unflushed: 0,
             lock,
         };
+        if synced {
+            log.write_again(&tail)?;
+        }
         log.file.seek(SeekFrom::End(0))?;
         Ok(log)
+    }
+
+    /// Makes a log just opened durable: a process killed, or whose sync failed, may have left what
+    /// it holds in the page cache alone.
+    fn write_again(&mut self, tail: &[u8]) -> io::Result<()> {
+        // The last segment written again, as the same bytes: after a failed sync, the OS may hold
+        // records that never reached the disk for written, so that syncing them again does nothing,
+        // and succeeds. Those checked, not the file's as it reads now, which may be the disk's. The
+        // segments before were synced before this one was begun.
+        self.file.write_all(tail)?;
+        if self.sync {
+            self.file.sync_all()?;
+        }
+        self.data_dirty = false;
+        // A node killed before it synced a segment it had begun left its name unsynced.
+        self.sync_dir()?;
+        self.dir_dirty = false;
+        Ok(())
     }
 
     /// Makes the next write fail, as a disk gone read-only does.
@@ -1474,7 +1504,7 @@ mod tests {
     #[test]
     fn a_log_filled_ahead_many_times_reads_back_whole() {
         let dir = tempfile::tempdir().unwrap();
-        let mut log = Log::open_simulated(dir.path(), 4 << 10, |_| {}).unwrap();
+        let mut log = Log::open_simulated(dir.path(), 4 << 10, Vec::new(), |_| {}).unwrap();
         // Several to a segment.
         log.fill_bytes = 1 << 10;
         let mut fills = 0;
