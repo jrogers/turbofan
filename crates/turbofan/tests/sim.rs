@@ -11,7 +11,9 @@
 //! segment created, removed or renamed, undone or not), then restarting from what's on disk; through it all, a leader a quarter
 //! of the time or more, for what one does under faults to be reached; nodes persisting as the driver
 //! does, batches taken while one is written queued behind it and written together, and inputs
-//! handled meanwhile; slow disks, what waits for a write late; and log records and snapshot files
+//! handled meanwhile; slow disks, what waits for a write late; disks whose writes and syncs fail, as
+//! a full one's do, for up to a second, the node stopping at each and started again, its write made
+//! in part, or whole but not synced, or its snapshot unsaved; and log records and snapshot files
 //! rotting on disk; nodes paused, as a long garbage collection or a stalled VM pauses a process, the
 //! leader often, then resumed to everything that reached them meanwhile, a leader by then perhaps
 //! replaced without knowing it, its clock jumped, or with clients asking it, one of which has
@@ -175,6 +177,10 @@ fn simulate() {
         assert!(covered.deposed_queries > 0, "no query reached a deposed leader behind another node");
         assert!(covered.doubts_of_few > 0, "no node of fewer than three voters was in doubt");
         assert!(covered.lone_terms_torn > 0, "no voter alone lost its power writing the term it led");
+        assert!(covered.writes_cut_short > 0, "no append failed partway");
+        assert!(covered.syncs_failed > 0, "no sync failed");
+        assert!(covered.snapshots_failed > 0, "no snapshot failed to save");
+        assert!(covered.failed_again > 0, "no node met a full disk again");
         assert!(covered.client_closes > 0, "no client closed its session");
         assert!(covered.service_closes > 0, "the service closed no session");
         assert!(covered.expiries > 0, "no session timed out");
@@ -231,6 +237,13 @@ struct Coverage {
     doubts_of_few: u64,
     /// Power losses of a voter alone with learners as it wrote the term it led.
     lone_terms_torn: u64,
+    /// Writes that failed: made in part, an append's record cut short, and whole but not synced.
+    /// And snapshots that did.
+    writes_cut_short: u64,
+    syncs_failed: u64,
+    snapshots_failed: u64,
+    /// Nodes that, started again, failed again on the same full disk.
+    failed_again: u64,
     /// Sessions closed by their clients, by the service, and timed out; and of those closed,
     /// ones with messages sent behind the close, never applied.
     client_closes: u64,
@@ -266,6 +279,10 @@ impl Coverage {
         self.deposed_queries += other.deposed_queries;
         self.doubts_of_few += other.doubts_of_few;
         self.lone_terms_torn += other.lone_terms_torn;
+        self.writes_cut_short += other.writes_cut_short;
+        self.syncs_failed += other.syncs_failed;
+        self.snapshots_failed += other.snapshots_failed;
+        self.failed_again += other.failed_again;
         self.client_closes += other.client_closes;
         self.service_closes += other.service_closes;
         self.expiries += other.expiries;
@@ -477,9 +494,11 @@ enum Fault {
     Expire,
     /// As [`Fault::TwoVoters`], but one voter at least.
     OneVoter,
+    /// Writes, syncs and snapshots fail now and then, for a while.
+    DiskError,
 }
 
-const FAULTS: [Fault; 18] = [
+const FAULTS: [Fault; 19] = [
     Fault::Drop,
     Fault::Duplicate,
     Fault::Late,
@@ -498,6 +517,7 @@ const FAULTS: [Fault; 18] = [
     Fault::ServiceClose,
     Fault::Expire,
     Fault::OneVoter,
+    Fault::DiskError,
 ];
 
 /// The faults a seed has on, as bits by [`Fault`]: every one in a quarter of the seeds, else each
@@ -869,6 +889,33 @@ impl Disk {
         later
     }
 
+    /// A write of `records` fails: the first `whole` are written, and some of the next one's bytes
+    /// after them, over the filler. The log mostly cuts those off, and then a restart mustn't doubt
+    /// it; or the disk fails that too, and it may, as for a torn write.
+    fn cut_short(&mut self, records: &[Record<'_>], whole: usize, rng: &mut Rng) {
+        let (log, _) = self.files.as_mut().expect("open while its node runs");
+        let bytes: Vec<u8> = records[..whole].iter().copied().flat_map(encode).collect();
+        log.append(&bytes).unwrap();
+        self.log.extend(records[..whole].iter().copied().map(encode));
+        self.files = None;
+        let (end, path) = self.end();
+        if !rng.one_in(3) {
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(end as u64).unwrap();
+            return;
+        }
+        self.torn = true;
+        let next = encode(records[whole]);
+        let cut = usize::try_from(rng.below(next.len() as u64)).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.resize(bytes.len().max(end + cut), 0);
+        bytes[end..end + cut].copy_from_slice(&next[..cut]);
+        // As in `tear`: the filler after it may match the rest.
+        if matches!(Record::decode(&bytes[end..]), Ok(Some(_))) {
+            self.log.push(next);
+        }
+        std::fs::write(&path, bytes).unwrap();
+    }
+
     /// Power lost writing `records` over filler, some of their sectors reaching the disk: the log
     /// has what of them is whole up to the first that isn't.
     fn tear_sectors(&mut self, records: &[Record<'_>], rng: &mut Rng) {
@@ -1096,6 +1143,8 @@ struct SimNode {
     /// The batches being written, until `written_at`: not yet on disk.
     writing: Vec<Batch>,
     written_at: Option<u64>,
+    /// Its disk's writes fail until then.
+    full_until: u64,
     /// Its disk is damaged: it stopped, and stays down until it's replaced.
     broken: bool,
     /// When it last broke.
@@ -1130,6 +1179,7 @@ impl SimNode {
             pipeline: Pipeline::default(),
             writing: Vec::new(),
             written_at: None,
+            full_until: 0,
             broken,
             broken_at: 0,
             wiped,
@@ -1765,6 +1815,11 @@ impl Sim {
                 self.crash(id, true);
                 return;
             }
+            if !batches[i].persist.is_empty() && self.disk_fails(id, 300) {
+                let ops: Vec<Persist> = batches.split_off(i).into_iter().flat_map(|b| b.persist).collect();
+                self.fail_write(id, &ops);
+                return;
+            }
             for op in &batches[i].persist {
                 let disk = &mut self.nodes.get_mut(&id).unwrap().disk;
                 let first = disk.first;
@@ -1805,6 +1860,44 @@ impl Sim {
         self.flush(id);
     }
 
+    /// Whether a write of node `id`'s fails: one time in `n`, and then every one for a while, as
+    /// a full disk's do.
+    fn disk_fails(&mut self, id: NodeId, n: u64) -> bool {
+        if !self.fault(Fault::DiskError) {
+            return false;
+        }
+        if self.now < self.nodes[&id].full_until {
+            self.covered.failed_again += 1;
+            return true;
+        }
+        let fails = self.rng.one_in(n);
+        if fails {
+            self.nodes.get_mut(&id).unwrap().full_until = self.now + self.rng.below(1000 * MS);
+        }
+        fails
+    }
+
+    /// Writing `ops` fails, or syncing them does, all written: the node stops, as the driver does,
+    /// having told no one, and is started again. What was written is there, as the kernel has it.
+    fn fail_write(&mut self, id: NodeId, ops: &[Persist]) {
+        let whole = usize::try_from(self.rng.below(ops.len() as u64 + 1)).unwrap();
+        let disk = &mut self.nodes.get_mut(&id).unwrap().disk;
+        // Damaged, nothing after reaches it: a restart finds that.
+        let written = ops[..whole].iter().all(|op| disk.apply(op).is_ok());
+        match ops.get(whole) {
+            None => self.covered.syncs_failed += 1,
+            Some(Persist::Append(records)) if written => {
+                let all: Vec<Record<'_>> = codec::records(records).map(Result::unwrap).collect();
+                let some = usize::try_from(self.rng.below(all.len() as u64)).unwrap();
+                disk.cut_short(&all, some, &mut self.rng);
+                self.covered.writes_cut_short += 1;
+            }
+            Some(_) => {}
+        }
+        // Nothing's being written now: it stops, no more reaching the disk.
+        self.crash(id, false);
+    }
+
     /// Whether node `id` leads as the only voter, with learners, and `batch` has its term.
     fn elects_alone(&self, id: NodeId, batch: &Batch) -> bool {
         let raft = self.nodes[&id].node.as_ref().unwrap().raft();
@@ -1840,6 +1933,18 @@ impl Sim {
     fn saved(&mut self, id: NodeId, incarnation: u64, save: SaveSnapshot) {
         let sim_node = &self.nodes[&id];
         if sim_node.incarnation != incarnation || sim_node.node.is_none() {
+            return;
+        }
+        if self.disk_fails(id, 20) {
+            // Cut short, its temporary file left behind: the node stops, as the driver does.
+            let writer: SnapshotWriter = Box::new(|out| {
+                out.write_all(b"part")?;
+                Err(io::ErrorKind::StorageFull.into())
+            });
+            let path = self.nodes[&id].disk.snapshots.path();
+            snapshot::save(path, save.index, save.term, save.members, writer, false).unwrap_err();
+            self.covered.snapshots_failed += 1;
+            self.crash(id, false);
             return;
         }
         let disk = &self.nodes[&id].disk;
