@@ -22,11 +22,12 @@ pub struct MetaFile {
 }
 
 impl MetaFile {
-    /// Opens or creates `path`, returning it and the meta it holds (the default for a new file).
+    /// Opens or creates `path`, returning it and the meta it holds (the default for a new file),
+    /// made durable if it wasn't.
     ///
     /// # Errors
     ///
-    /// If the file can't be opened or read.
+    /// If the file can't be opened, read, written or synced.
     pub fn open(path: &Path) -> io::Result<(Self, Meta)> {
         Self::open_with(path, true)
     }
@@ -46,8 +47,15 @@ impl MetaFile {
             // Else a new file's entry may be lost with power, and its synced vote with it.
             crate::log::sync_dir(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
         }
-        let (generation, meta) = latest(&file)?.unwrap_or_default();
-        Ok((Self { file, generation, sync }, meta))
+        let Some((generation, meta)) = latest(&file)? else {
+            return Ok((Self { file, generation: 0, sync }, Meta::default()));
+        };
+        // Saved again where it is, as the same bytes, so that it's durable: a node killed between a
+        // save's write and its sync, or whose sync failed, left it in the page cache alone. The
+        // node would repeat its vote unsaved, then lose it with the power and vote for another.
+        let mut file = Self { file, generation: generation - 1, sync };
+        file.save(meta)?;
+        Ok((file, meta))
     }
 
     /// The meta the file at `path` holds, if it has one whole, changing nothing.
@@ -122,6 +130,25 @@ mod tests {
         file.save(Meta { term: 4, vote: None }).unwrap();
         drop(file);
         assert_eq!(MetaFile::open(&path).unwrap().1, Meta { term: 4, vote: None });
+    }
+
+    /// What's opened is written again, in place: read from the page cache, it may never have
+    /// reached the disk. The save before it stays.
+    #[test]
+    fn opening_saves_what_it_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta");
+        let (mut file, _) = MetaFile::open(&path).unwrap();
+        file.save(Meta { term: 3, vote: Some(NodeId(2)) }).unwrap();
+        file.save(Meta { term: 4, vote: Some(NodeId(1)) }).unwrap();
+        let long_ago = std::time::SystemTime::UNIX_EPOCH;
+        file.file.set_modified(long_ago).unwrap();
+        drop(file);
+        let before = std::fs::read(&path).unwrap();
+        let (_, meta) = MetaFile::open(&path).unwrap();
+        assert_eq!(meta, Meta { term: 4, vote: Some(NodeId(1)) });
+        assert_ne!(std::fs::metadata(&path).unwrap().modified().unwrap(), long_ago, "written");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "as it was");
     }
 
     /// A save torn at any byte leaves the previous meta.

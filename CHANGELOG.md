@@ -16,6 +16,16 @@ a patch version (0.1.1) doesn't.
   whole entries in it reached. It was empty. Older versions read only whether it's there.
 - `Fault::Doubt`, to `Config::on_fault`, as a node starts with its log in doubt.
 
+### Fixed
+
+- A node started again makes what it reads from its disk durable before it relies on it: its vote, its
+  latest snapshot's name and its log's segments'. Killed between writing one and syncing it, it took
+  it for durable from the page cache. Losing power after that, it could forget a vote it had repeated
+  and vote for another in the same term, or lose a snapshot its log had been compacted to.
+- An append that fails partway, on a full disk, say, is cut off the log as the node stops. Left there,
+  it could put the log in doubt on the next start, and nodes that filled up together might elect no
+  leader.
+
 ## 0.15.6 (2026-12-31)
 
 ### Changed

@@ -240,6 +240,8 @@ impl Log {
         file.set_len(file_len)?;
         if sync {
             file.sync_all()?;
+            // A node killed before it synced a segment it had begun left its name unsynced.
+            sync_dir(dir)?;
         }
         let mut log = Self {
             dir: dir.into(),
@@ -371,7 +373,11 @@ impl Log {
     /// Writes `count` whole records, `bytes`, at the end of the current segment.
     fn write_run(&mut self, bytes: &[u8], count: u64) -> io::Result<()> {
         self.data_dirty |= !bytes.is_empty();
-        self.file.write_all(bytes)?;
+        if let Err(e) = self.file.write_all(bytes) {
+            // If that fails too, a restart cuts it off, in doubt unless filler tells what it was.
+            let _ = self.cut_back();
+            return Err(e);
+        }
         self.file_len += crate::widen(bytes.len());
         self.next_index += count;
         if self.file_len > self.filled_to {
@@ -390,6 +396,14 @@ impl Log {
                 let _ = flush.try_send(file);
             }
         }
+        Ok(())
+    }
+
+    /// Cuts off what a failed write left after the records, which a restart could take for damage
+    /// and doubt the log for: a full disk's nodes, all in doubt, might then elect no one.
+    fn cut_back(&mut self) -> io::Result<()> {
+        self.file.set_len(self.file_len)?;
+        self.filled_to = self.file_len;
         Ok(())
     }
 
@@ -1533,6 +1547,25 @@ mod tests {
         let long = filler(7, MAX_FILLER_BYTES).iter().chain(filler(7, SECTOR_BYTES)).copied().collect::<Vec<_>>();
         assert!(is_filler(7, &long), "longer than is given at once");
         assert!(!is_filler(8, &long));
+    }
+
+    /// What a write that failed partway left is cut off, with filler after it or none: opened
+    /// again, the log has its records, and no doubt. Left there, with none, it's doubted.
+    #[test]
+    fn a_failed_writes_bytes_are_cut_off() {
+        for (fsync, cut) in [(Fsync::EachBatch, true), (Fsync::Never, true), (Fsync::Never, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = Log::open(dir.path(), fsync, |_| {}).unwrap();
+            log.append(&test_records(1, 2)).unwrap();
+            log.sync().unwrap();
+            log.file.write_all(&test_records(3, 1)[..RECORD_HEADER + 1]).unwrap();
+            if cut {
+                log.cut_back().unwrap();
+            }
+            drop(log);
+            let (log, found) = open(dir.path());
+            assert_eq!((found, log.in_doubt()), (vec![1, 2], !cut), "{fsync:?}");
+        }
     }
 
     /// Less filler than tells it from a record's own bytes leaves doubt: the end of a record, in a

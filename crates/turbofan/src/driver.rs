@@ -882,6 +882,9 @@ impl Storage {
     ) -> io::Result<(Self, crate::meta::Meta, Option<(crate::raft::Snapshot, impl io::Read + use<>)>, Entries)> {
         let snapshots = dir.join("snapshots");
         crate::log::create_dir_durably(&snapshots)?;
+        // A node killed between renaming a snapshot into place and syncing that left it to be lost
+        // with the power, and the log is about to be compacted, or reset, to go on from it.
+        crate::log::sync_dir(&snapshots)?;
         let snapshot = snapshot::load(&snapshots)?;
         let mut entries = Entries::default();
         let mut log = Log::open(&dir.join("log"), fsync, |record| entries.recover(record, window_bytes))?;
