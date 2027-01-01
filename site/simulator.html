@@ -158,7 +158,7 @@
       <div class="controls">
         <button id="crash-leader">Crash the leader</button>
         <button id="transfer">Hand over</button>
-        <button id="snapshot">Snapshot</button>
+        <button id="snapshot" title="Each node saves its state, and can drop the log before it">Snapshot</button>
         <button id="heal">Mend links</button>
         <label><input type="checkbox" id="chaos"> Random faults</label>
       </div>
@@ -290,6 +290,8 @@ const node = (id) => state.nodes[id - 1];
 function tell(before) {
   state.nodes.forEach((n, i) => {
     const was = before.nodes[i];
+    // Each node takes its own, at the same entry: once is enough to say so.
+    if (n.id === state.leader && n.snapshot > was.snapshot) note(`a snapshot up to entry ${n.snapshot}, on each node`);
     if (n.role === was.role && n.term === was.term) return;
     if (n.role === "down") note(`node ${n.id} crashed`);
     else if (was.role === "down") note(`node ${n.id} started again, from its disk`);
@@ -365,7 +367,7 @@ function render() {
   state.nodes.forEach((n, i) => {
     const { row, what, power, isolate, log } = rows[i], down = n.role === "down";
     row.className = `node ${n.id === state.leader ? "leading" : ""} ${down ? "down" : ""}`;
-    setText(what, down ? "down" : `${n.role} · term ${n.term} · applied ${n.applied}`);
+    setText(what, down ? "down" : `${n.role} · term ${n.term} · applied ${n.applied}${n.snapshot ? ` · snapshot ${n.snapshot}` : ""}`);
     setText(power, down ? "Start" : "Crash");
     power.setAttribute("aria-label", `${down ? "Start" : "Crash"} node ${n.id}`);
     const alone = isolated(n.id);
