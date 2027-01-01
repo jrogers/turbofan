@@ -9,6 +9,8 @@ Called by scripts/site.sh, which runs mdBook after it:
 - the landing page, OUT/index.html: site/index.html with the version, and the counter example
   (crates/turbofan/examples/counter.rs) and the command line that runs it, filled in, and
   the benchmark's figures, from the results in the guide's performance chapter.
+- the simulator's page, OUT/simulator.html: site/simulator.html with the version filled in. Its
+  WebAssembly, scripts/site.sh builds.
 
 Then, with --finish, after mdBook has built the book into OUT/guide:
 
@@ -69,6 +71,7 @@ def main(book: Path, out: Path, ref: str) -> None:
         page = page.replace(f"{{{{bench.{name}}}}}", html.escape(value, quote=False))
     assert "{{" not in page, "a placeholder in site/index.html has nothing to fill it"
     (out / "index.html").write_text(page)
+    (out / "simulator.html").write_text((ROOT / "site" / "simulator.html").read_text().replace("{{version}}", version()))
 
 
 def summary(index: str, chapters: list[str]) -> str:

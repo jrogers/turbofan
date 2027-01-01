@@ -33,8 +33,13 @@ before writing code.
   `SIM_SEEDS=1000 cargo test -p turbofan --release --test sim` for a longer simulation; a failure
   prints `SIM_SEED=<n>`, which replays it.
 - `scripts/site.sh [--serve]` builds the website into `target/site` (mdbook, mdbook-mermaid): the
-  landing page `site/index.html`, and the cluster's guide and ARCHITECTURE.md as a book, assembled
+  landing page `site/index.html`, the simulator, and the cluster's guide and ARCHITECTURE.md as a book, assembled
   by `site/build.py`, which fails the build if what it reads from the docs moves.
+- `crates/simulator` is the website's simulator (`site/simulator.html`): `testing::Cluster` as
+  WebAssembly, unpublished. What it needs of the cluster beyond the `testing` API is hidden, in
+  `testing/view.rs`. `turbofan` must build for `wasm32-unknown-unknown` (`rust-toolchain.toml` has rustup
+  install it) without `driver`, `cli`, `remote` and `tls`. To see the page: `scripts/site.sh`, then
+  `python3 -m http.server -d target/site`.
 - `scripts/mutants.sh [base]` (cargo-mutants) mutation-tests the Rust changed since `base` (the commit
   before `HEAD` by default): a mutant the tests miss is code they don't check. CI runs it on each push
   and pull request, a missed mutant a warning on its line.

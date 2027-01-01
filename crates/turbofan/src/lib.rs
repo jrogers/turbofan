@@ -14,6 +14,10 @@
 //! storage (`raft`, `node`, `log`, `meta`, `pipeline`, `snapshot`, `codec` and `wire`) are public
 //! for the simulation, the fuzz targets and the benchmark, but hidden here and not covered: they
 //! may change in any release. What a service needs of them is re-exported at the root.
+#![cfg_attr(
+    target_family = "wasm",
+    allow(dead_code, unused_imports, reason = "what only the driver, which isn't built, calls")
+)]
 #![warn(clippy::unwrap_used)]
 // Conversions go through `From`, `TryFrom` or `widen`, never `as`: the cast lints miss
 // `usize as u64`, which is lossless only on targets where usize fits.
@@ -39,17 +43,23 @@ macro_rules! guide_links {
 pub mod guide;
 
 pub mod capture;
+// What does IO on tokio (here, `driver`, `remote` and `tls`) isn't in a WebAssembly build: the core is,
+// with the cluster in memory (`testing`), for the website's simulator (crates/simulator).
+#[cfg(not(target_family = "wasm"))]
 mod cli;
 pub mod client;
 // The cluster's framing, for the simulation, the fuzz targets and the tests: not part of the API.
 #[doc(hidden)]
 pub mod codec;
 mod drive_flush;
+#[cfg(not(target_family = "wasm"))]
 pub mod driver;
 pub mod metrics;
+#[cfg(not(target_family = "wasm"))]
 mod remote;
 #[cfg(feature = "testing")]
 pub mod testing;
+#[cfg(not(target_family = "wasm"))]
 pub mod tls;
 
 // The core and its storage: public for the simulation, the fuzz targets and the benchmark, but not
@@ -67,12 +77,14 @@ pub mod raft;
 #[doc(hidden)]
 pub mod snapshot;
 
+#[cfg(not(target_family = "wasm"))]
 pub use cli::{run, run_with};
 pub use node::{
     Config as NodeConfig, Ctx, Effect, MAX_EGRESS_RING, MAX_PRINCIPAL_BYTES, MAX_SESSIONS, PROTOCOL, PayloadTooLong,
     Service, SessionId, SnapshotWriter,
 };
 pub use raft::{Config as RaftConfig, MAX_MEMBERS, Member, NodeId, Role};
+#[cfg(not(target_family = "wasm"))]
 pub use remote::{Admin, AdminError, Captured, ClusterClient, ClusterStatus, MemberStatus};
 pub use wire::CloseReason;
 

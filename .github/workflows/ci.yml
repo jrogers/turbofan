@@ -24,6 +24,17 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  # The website's simulator (crates/simulator) as WebAssembly, whose target rust-toolchain.toml names:
+  # the core builds without the driver, and what's built runs.
+  simulator:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p turbofan-simulator --lib --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo build -p turbofan-simulator --lib --release --locked --target wasm32-unknown-unknown
+      - run: node crates/simulator/check.mjs target/wasm32-unknown-unknown/release/turbofan_simulator.wasm
+
   # The oldest Rust supported (the workspace's rust-version); the other jobs use stable.
   msrv:
     runs-on: ubuntu-latest

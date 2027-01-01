@@ -20,12 +20,16 @@ all-features = true
 [dependencies]
 crc32c.workspace = true
 metrics.workspace = true
-socket2.workspace = true
-tokio.workspace = true
 tokio-rustls = { workspace = true, optional = true }
 # Not used directly: at least 0.23.48, whose key exchange is post-quantum first.
 rustls = { workspace = true, optional = true }
 turbofan-sbe.workspace = true
+
+# The driver's and the remote clients': not in WebAssembly, which has the core and the cluster in
+# memory (`testing`) alone.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+socket2.workspace = true
+tokio.workspace = true
 
 # macOS: a plain fsync, and one F_FULLFSYNC shared by the logs syncing at once (src/drive_flush.rs).
 [target.'cfg(target_vendor = "apple")'.dependencies]

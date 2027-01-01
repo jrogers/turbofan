@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Turbofan simulator: a Raft cluster in your browser</title>
+<meta name="description" content="Crash nodes, cut links and lose messages in a real Turbofan cluster, compiled to WebAssembly and running in your browser.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://jrogers.github.io/turbofan/simulator.html">
+<meta property="og:title" content="Turbofan simulator: a Raft cluster in your browser">
+<meta property="og:description" content="Crash nodes, cut links and lose messages in a real Turbofan cluster, compiled to WebAssembly and running in your browser.">
+<meta property="og:image" content="https://jrogers.github.io/turbofan/social.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<style>
+  :root {
+    color-scheme: light dark;
+    --ink: #15171c; --ink-2: #4a4f5a; --ink-3: #737885; --paper: #ffffff; --tint: #f6f5f2; --panel: #ffffff;
+    --rule: #e4e2dc; --accent: #2f6fed; --accent-ink: #1f56c7; --bad: #c8372d;
+    --heartbeat: #9a9da6; --append: #2f6fed; --ack: #128a7e; --vote: #c77700; --snapshot: #8a4fd3; --client: #3c8f3c;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #ecebe6; --ink-2: #b9b8b2; --ink-3: #8d8c87; --paper: #0f1013; --tint: #15171b; --panel: #191b20;
+      --rule: #2a2d33; --accent-ink: #7aa7ff; --bad: #ff7b70;
+      --heartbeat: #7d808a; --append: #6d9dff; --ack: #3cc4b5; --vote: #f0a63a; --snapshot: #b98bf5; --client: #71c671;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.55 var(--sans); -webkit-font-smoothing: antialiased; }
+  a { color: var(--accent-ink); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1200px; margin: 0 auto; padding: 0 24px; }
+  .bar { border-bottom: 1px solid var(--rule); }
+  .bar .wrap { display: flex; align-items: center; gap: 24px; height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 700; font-size: 1.05rem; }
+  .brand:hover { text-decoration: none; }
+  .brand img { width: 28px; height: 28px; }
+  .bar nav { display: flex; gap: 22px; margin-left: auto; font-size: 0.94rem; }
+  .bar nav a { color: var(--ink-2); }
+  h1 { font-size: 1.7rem; letter-spacing: -0.025em; line-height: 1.2; margin: 28px 0 6px; }
+  h2 { font-size: 1.1rem; margin: 0 0 8px; }
+  .sub { color: var(--ink-2); margin: 0 0 20px; max-width: 46em; }
+
+  button, select { font: 600 0.88rem var(--sans); color: var(--ink); background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 7px 12px; cursor: pointer; }
+  button:hover, select:hover { border-color: var(--ink-3); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; min-width: 5.5em; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .controls label { display: inline-flex; align-items: center; gap: 7px; font-size: 0.88rem; color: var(--ink-2); }
+  .clock { margin-left: auto; font: 0.88rem var(--mono); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; margin: 16px 0; align-items: start; }
+  .panel { background: var(--panel); border: 1px solid var(--rule); border-radius: 14px; padding: 16px; }
+  canvas { display: block; width: 100%; height: auto; touch-action: manipulation; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 0.8rem; color: var(--ink-2); margin: 8px 0 0; padding: 0; list-style: none; }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: var(--c); }
+  .legend .cell { border-radius: 2px; width: 10px; height: 12px; vertical-align: -1px; }
+
+  .node { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--rule); }
+  .node:first-child { padding-top: 0; }
+  .node b { font-size: 0.95rem; }
+  .node .what { display: inline-block; color: var(--ink-2); font: 0.8rem var(--mono); font-variant-numeric: tabular-nums; margin-left: 8px; }
+  .node .buttons { display: flex; gap: 6px; }
+  .node button { padding: 3px 9px; font-size: 0.8rem; }
+  .log { grid-column: 1 / -1; display: flex; gap: 2px; height: 16px; }
+  .log span { flex: 0 1 15px; border-radius: 2px; border: 1.5px solid var(--c); }
+  .log .durable { background: color-mix(in srgb, var(--c) 35%, transparent); }
+  .log .committed { background: var(--c); }
+  .leading b { color: var(--accent-ink); }
+  .down { opacity: 0.6; }
+
+  .sliders { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+  .sliders label { font-size: 0.84rem; color: var(--ink-2); }
+  .sliders input { width: 100%; accent-color: var(--accent); }
+  .events { margin: 0; padding: 0; list-style: none; font: 0.8rem/1.7 var(--mono); color: var(--ink-2); height: 11em; overflow: auto; }
+  .stats { display: flex; flex-wrap: wrap; gap: 4px 22px; margin: 16px 0 8px; padding-top: 14px; border-top: 1px solid var(--rule); font-size: 0.88rem; color: var(--ink-2); }
+  .stats b { color: var(--ink); font-variant-numeric: tabular-nums; }
+  #failure { border: 1px solid var(--bad); color: var(--bad); border-radius: 10px; padding: 12px 16px; margin: 0 0 16px; overflow-wrap: anywhere; }
+  .about { color: var(--ink-2); font-size: 0.94rem; max-width: 52em; margin: 28px 0 60px; }
+  .about h2 { color: var(--ink); }
+  [hidden] { display: none !important; }
+  @media (max-width: 860px) { .layout { grid-template-columns: minmax(0, 1fr); } .wrap { padding: 0 16px; } }
+  @media (max-width: 600px) { .bar nav a.wide { display: none; } .sliders { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="wrap">
+    <a class="brand" href="./"><img src="logo.svg" alt="">Turbofan</a>
+    <nav>
+      <a href="guide/">Guide</a>
+      <a class="wide" href="guide/architecture.html">Architecture</a>
+      <a href="https://github.com/jrogers/turbofan">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <h1>A cluster in your browser</h1>
+  <p class="sub">Turbofan {{version}}'s own Raft, sessions and clients, compiled to WebAssembly, on a
+  simulated network and disk. Click a node to crash it, or a link to cut it, and watch the cluster carry on.</p>
+
+  <div id="failure" role="alert" hidden></div>
+  <noscript><p>The simulator needs JavaScript and WebAssembly.</p></noscript>
+
+  <div class="controls">
+    <button class="primary" id="play" disabled>Play</button>
+    <button id="step" disabled title="Run for 5 ms of the cluster's time">Step 5 ms</button>
+    <label>Speed
+      <select id="speed">
+        <option value="0.01">1/100</option>
+        <option value="0.0333">1/30</option>
+        <option value="0.0667" selected>1/15</option>
+        <option value="0.2">1/5</option>
+        <option value="1">real time</option>
+      </select>
+    </label>
+    <label>Nodes
+      <select id="nodes"><option>3</option><option selected>5</option><option>7</option></select>
+    </label>
+    <button id="again" title="From the start, with the same seed, and what was done to it">Replay</button>
+    <button id="fresh">New run</button>
+    <button id="share">Copy link</button>
+    <span class="clock" id="clock"></span>
+  </div>
+
+  <div class="layout">
+    <section class="panel" aria-label="The cluster">
+      <canvas id="stage" role="img" aria-label="The nodes, the clients below them, and the messages between them. The list of nodes has the same controls."></canvas>
+      <ul class="legend">
+        <li><i style="--c: var(--append)"></i>entries</li>
+        <li><i style="--c: var(--ack)"></i>acks</li>
+        <li><i style="--c: var(--heartbeat)"></i>heartbeats</li>
+        <li><i style="--c: var(--vote)"></i>votes</li>
+        <li><i style="--c: var(--snapshot)"></i>snapshots</li>
+        <li><i style="--c: var(--client)"></i>clients</li>
+        <li><b style="color: var(--bad)">×</b> lost</li>
+      </ul>
+      <div class="sliders">
+        <label>Messages a second, each client: <b id="rate-value"></b><input id="rate" type="range" min="0" max="100" step="5"></label>
+        <label>Lost between nodes: <b id="loss-value"></b><input id="loss" type="range" min="0" max="50" step="1"></label>
+        <label>Late by up to: <b id="jitter-value"></b><input id="jitter" type="range" min="0" max="50" step="5"></label>
+      </div>
+    </section>
+
+    <section class="panel" aria-label="The nodes">
+      <div id="list"></div>
+      <ul class="legend" style="margin-bottom: 14px">
+        <li><i class="cell" style="background: none; border: 1.5px solid var(--ink-3)"></i>not yet on disk</li>
+        <li><i class="cell" style="background: color-mix(in srgb, var(--ink-3) 35%, transparent); border: 1.5px solid var(--ink-3)"></i>on disk</li>
+        <li><i class="cell" style="background: var(--ink-3)"></i>committed</li>
+        <li>a colour for each term</li>
+      </ul>
+      <div class="controls">
+        <button id="crash-leader">Crash the leader</button>
+        <button id="transfer">Hand over</button>
+        <button id="snapshot">Snapshot</button>
+        <button id="heal">Mend links</button>
+        <label><input type="checkbox" id="chaos"> Random faults</label>
+      </div>
+      <p class="stats">
+        <span>Sent <b id="sent">0</b></span>
+        <span>Answered <b id="answered">0</b></span>
+        <span title="Each time a node applied a message another had, their states were the same">Nodes compared, and agreed <b id="checked">0</b> times</span>
+      </p>
+      <ul class="events" id="events" aria-label="What happened, latest first" tabindex="0"></ul>
+    </section>
+  </div>
+
+  <section class="about">
+    <h2>What you're watching</h2>
+    <p>The same code a real node runs decides everything here: who leads, what's committed, what's sent
+    again. Only what's around it is simulated, and slowed down to be seen: a message takes 20 ms and a write
+    5 ms, where a data centre's take a fraction of one. As each message is applied, the page checks that it's
+    applied once and in order, that every node that has applied as many has the same state, and that each
+    client is answered once for each message, in order. A check that fails stops the run and says so.</p>
+    <p>A run depends only on its seed and what you do to it, so a copied link replays it exactly, on the same
+    version of this page. This isn't the simulation Turbofan is tested with, which also tears writes, rots
+    disks, skews clocks and changes members, over hundreds of thousands of events a seed:
+    <a href="guide/architecture.html#how-its-tested">how it's tested</a>.</p>
+  </section>
+</main>
+
+<script type="module">
+// The actions of crates/simulator's `Sim::act`, by number.
+const CRASH = 0, RESTART = 1, ISOLATE = 2, LINK = 3, MEND = 4, TRANSFER = 5, SNAPSHOT = 6, RATE = 7, LOSS = 8, JITTER = 9, CHAOS = 10;
+const STEP_MICROS = 5000;
+// A link is no longer than browsers and chat programs take.
+const MAX_SHARED_ACTIONS = 200;
+const MAX_EVENTS = 200;
+// What a frame may run for, in real milliseconds: a tab in the background doesn't race to catch up.
+const MAX_FRAME_MS = 100;
+const WIDTH = 640, HEIGHT = 590, CENTRE = { x: 320, y: 232 }, RING = 180, NODE = 34, CLIENT_Y = 545;
+const TERMS = ["#2f6fed", "#c77700", "#128a7e", "#8a4fd3", "#c2417c", "#5f8f1d"];
+
+const $ = (id) => document.getElementById(id);
+const canvas = $("stage"), draw = canvas.getContext("2d");
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let module, wasm, state, rows = [];
+let run; // { seed, nodes, start, done: [[at, op, a, b]], ahead: [the same, to replay] }
+let playing = !calm, failed = false, carry = 0, last = 0;
+
+function text(at, length) {
+  return new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, at >>> 0, length >>> 0));
+}
+
+// Calls the simulator. A check that fails traps: nothing more can be asked of it but why.
+function call(f) {
+  if (failed) return;
+  try {
+    return f();
+  } catch (error) {
+    failed = true;
+    playing = false;
+    const why = text(wasm.failure(), wasm.failure_len()) || String(error);
+    fail(`A check failed in run ${location.href}: ${why}. Please report it, with this link.`);
+  }
+}
+
+function fail(message) {
+  $("failure").textContent = message;
+  $("failure").hidden = false;
+  buttons();
+}
+
+function begin(seed, nodes, ahead = []) {
+  wasm = new WebAssembly.Instance(module, {}).exports;
+  failed = false;
+  carry = 0;
+  state = undefined;
+  $("failure").hidden = true;
+  $("events").replaceChildren();
+  $("nodes").value = nodes;
+  call(() => wasm.start(seed, nodes));
+  run = { seed, nodes, start: 0, done: [], ahead };
+  list(nodes);
+  look();
+  run.start = state?.now ?? 0;
+  share();
+  render();
+  buttons();
+}
+
+// Runs to `to`, doing what a link's run did on the way, when it did.
+function runTo(to) {
+  while (run.ahead.length && run.start + run.ahead[0][0] <= to) {
+    const [at, op, a, b] = run.ahead.shift();
+    advance(run.start + at - state.now);
+    look();
+    perform(op, a, b);
+    if (failed) return;
+  }
+  advance(to - state.now);
+  look();
+}
+
+const advance = (micros) => micros > 0 && call(() => wasm.advance(micros));
+
+function perform(op, a, b) {
+  run.done.push([state.now - run.start, op, a, b]);
+  call(() => wasm.act(op, a, b));
+  look();
+  share();
+}
+
+// Someone acts: what's left of a link's run is no longer what happens.
+function act(op, a = 0, b = 0) {
+  if (failed) return;
+  run.ahead = [];
+  perform(op, a, b);
+  render();
+}
+
+function look() {
+  const json = call(() => { const at = wasm.state(); return text(at, wasm.state_len()); });
+  if (json === undefined) return;
+  const before = state;
+  state = JSON.parse(json);
+  if (before) tell(before);
+  else note(state.leader ? `node ${state.leader} leads term ${node(state.leader).term}` : "no leader yet");
+}
+
+const node = (id) => state.nodes[id - 1];
+
+// What changed since `before`, in words.
+function tell(before) {
+  state.nodes.forEach((n, i) => {
+    const was = before.nodes[i];
+    if (n.role === was.role && n.term === was.term) return;
+    if (n.role === "down") note(`node ${n.id} crashed`);
+    else if (was.role === "down") note(`node ${n.id} started again, from its disk`);
+    else if (n.role === "leader") note(`node ${n.id} was elected leader of term ${n.term}`);
+    else if (was.role === "leader") note(`node ${n.id} stood down, in term ${n.term}`);
+    else if (n.role === "candidate" && was.role !== "candidate") note(`node ${n.id} heard no leader, and stands for election`);
+  });
+  const key = (cut) => cut.join("–"), cuts = state.cuts.map(key), had = before.cuts.map(key);
+  const cut = cuts.filter((c) => !had.includes(c)), mended = had.filter((c) => !cuts.includes(c));
+  if (cut.length) note(`link${cut.length > 1 ? "s" : ""} ${cut.join(", ")} cut`);
+  if (mended.length) note(`link${mended.length > 1 ? "s" : ""} ${mended.join(", ")} mended`);
+}
+
+function note(what) {
+  const item = document.createElement("li");
+  item.textContent = `${seconds().padStart(8)}  ${what}`;
+  item.style.whiteSpace = "pre-wrap";
+  $("events").prepend(item);
+  if ($("events").childElementCount > MAX_EVENTS) $("events").lastChild.remove();
+}
+
+const seconds = () => `${((state.now - (run?.start || state.now)) / 1e6).toFixed(3)} s`;
+
+// The address always links to the run so far.
+function share() {
+  const whole = run.done.concat(run.ahead);
+  const actions = whole.slice(0, MAX_SHARED_ACTIONS).map((a) => a.join(".")).join("_");
+  $("share").disabled = whole.length > MAX_SHARED_ACTIONS;
+  $("share").title = $("share").disabled ? "Too much was done to this run for a link" : "A link that replays this run";
+  history.replaceState(null, "", `#seed=${run.seed}&nodes=${run.nodes}${actions && `&run=${actions}`}`);
+}
+
+// A run from a link, which anyone may have changed: the simulator ignores actions that make no sense.
+function linked() {
+  const given = new URLSearchParams(location.hash.slice(1));
+  const whole = (value) => (/^\d{1,10}$/.test(value ?? "") ? Math.min(Number(value), 0xffffffff) : undefined);
+  const nodes = [3, 5, 7].includes(whole(given.get("nodes"))) ? whole(given.get("nodes")) : 5;
+  const actions = (given.get("run") ?? "").split("_").map((a) => a.split(".").map(whole));
+  const sound = actions.filter((a) => a.length === 4 && !a.includes(undefined)).slice(0, MAX_SHARED_ACTIONS);
+  return [whole(given.get("seed")) ?? randomSeed(), nodes, sound.sort((a, b) => a[0] - b[0])];
+}
+
+const randomSeed = () => Math.floor(Math.random() * 1e6);
+
+// The list of nodes: made once a run, then kept up to date.
+function list(nodes) {
+  const make = (tag, parent, props = {}) => parent.appendChild(Object.assign(document.createElement(tag), props));
+  $("list").replaceChildren();
+  rows = Array.from({ length: nodes }, (_, i) => {
+    const id = i + 1, row = make("div", $("list"), { className: "node" });
+    const name = make("div", row);
+    make("b", name, { textContent: `Node ${id}` });
+    const what = make("span", name, { className: "what" });
+    const both = make("div", row, { className: "buttons" });
+    const power = make("button", both, { onclick: () => toggle(id) });
+    const isolate = make("button", both, { textContent: "Isolate", onclick: () => act(ISOLATE, id) });
+    isolate.setAttribute("aria-label", `Cut node ${id} off from the others`);
+    const log = make("div", row, { className: "log", ariaHidden: "true" });
+    return { row, what, power, log };
+  });
+}
+
+const toggle = (id) => act(node(id).role === "down" ? RESTART : CRASH, id);
+
+function setText(element, value) {
+  if (element.textContent !== value) element.textContent = value;
+}
+
+function render() {
+  if (!state) return;
+  state.nodes.forEach((n, i) => {
+    const { row, what, power, log } = rows[i], down = n.role === "down";
+    row.className = `node ${n.id === state.leader ? "leading" : ""} ${down ? "down" : ""}`;
+    setText(what, down ? "down" : `${n.role} · term ${n.term} · applied ${n.applied}`);
+    setText(power, down ? "Start" : "Crash");
+    power.setAttribute("aria-label", `${down ? "Start" : "Crash"} node ${n.id}`);
+    while (log.childElementCount > n.log.length) log.lastChild.remove();
+    while (log.childElementCount < n.log.length) log.append(document.createElement("span"));
+    n.log.forEach(([index, term, durable], at) => {
+      const cell = log.children[at];
+      const name = index <= (n.commit ?? 0) ? "committed" : durable ? "durable" : "";
+      if (cell.className !== name) cell.className = name;
+      const colour = TERMS[term % TERMS.length];
+      if (cell.dataset.term !== String(term)) { cell.dataset.term = term; cell.style.setProperty("--c", colour); }
+    });
+  });
+  const total = (what) => state.clients.reduce((sum, c) => sum + c[what], 0).toLocaleString("en");
+  setText($("sent"), total("sent"));
+  setText($("answered"), total("answered"));
+  setText($("checked"), state.checked.toLocaleString("en"));
+  setText($("clock"), `seed ${run.seed} · ${seconds()}${run.ahead.length ? " · replaying" : ""}`);
+  $("crash-leader").disabled = $("transfer").disabled = $("snapshot").disabled = !state.leader || failed;
+  $("heal").disabled = !state.cuts.length || failed;
+  $("chaos").checked = state.chaos;
+  for (const [id, value, unit] of [["rate", state.rate, ""], ["loss", state.loss, "%"], ["jitter", state.jitter, " ms"]]) {
+    if (document.activeElement !== $(id) || run.ahead.length) $(id).value = value;
+    setText($(`${id}-value`), `${$(id).value}${unit}`);
+  }
+  paint();
+}
+
+function place(end) {
+  if (end > 100) return { x: CENTRE.x + (end - 102) * 170, y: CLIENT_Y };
+  if (end === 0) return { x: 40, y: CLIENT_Y };
+  const angle = ((end - 1) / run.nodes) * 2 * Math.PI - Math.PI / 2;
+  return { x: CENTRE.x + RING * Math.cos(angle), y: CENTRE.y + RING * Math.sin(angle) };
+}
+
+function paint() {
+  const scale = (canvas.clientWidth / WIDTH) * devicePixelRatio;
+  const [width, height] = [Math.round(WIDTH * scale), Math.round(HEIGHT * scale)];
+  if (canvas.width !== width || canvas.height !== height) [canvas.width, canvas.height] = [width, height];
+  draw.setTransform(scale, 0, 0, scale, 0, 0);
+  draw.clearRect(0, 0, WIDTH, HEIGHT);
+  const style = getComputedStyle(document.documentElement), colour = (name) => style.getPropertyValue(`--${name}`);
+  const cuts = new Set(state.cuts.map(String));
+  draw.lineWidth = 1.5;
+  for (const [a, b] of links()) {
+    const [p, q] = [place(a), place(b)], cut = cuts.has(`${a},${b}`);
+    draw.strokeStyle = cut ? colour("bad") : colour("ink-3");
+    draw.globalAlpha = cut ? 1 : 0.35;
+    draw.setLineDash(cut ? [3, 7] : []);
+    draw.beginPath(); draw.moveTo(p.x, p.y); draw.lineTo(q.x, q.y); draw.stroke();
+  }
+  draw.setLineDash([]);
+  draw.globalAlpha = 1;
+  for (const m of state.messages) message(m, colour);
+  draw.textAlign = "center";
+  draw.textBaseline = "middle";
+  for (const n of state.nodes) circle(n, colour);
+  state.clients.forEach((c, i) => {
+    const { x, y } = place(101 + i);
+    draw.fillStyle = colour("panel"); draw.strokeStyle = colour("client"); draw.lineWidth = 2;
+    draw.beginPath(); draw.roundRect(x - 46, y - 19, 92, 38, 8); draw.fill(); draw.stroke();
+    draw.fillStyle = colour("ink"); draw.font = `600 13px ${colour("sans")}`;
+    draw.fillText(`Client ${i + 1}`, x, y - 6);
+    draw.fillStyle = colour("ink-2"); draw.font = `11px ${colour("mono")}`;
+    draw.fillText(`${c.sent - c.answered} waiting`, x, y + 9);
+  });
+}
+
+function circle(n, colour) {
+  const { x, y } = place(n.id), down = n.role === "down", leads = n.role === "leader";
+  draw.globalAlpha = down ? 0.45 : 1;
+  draw.fillStyle = leads ? colour("accent") : colour("panel");
+  draw.strokeStyle = down ? colour("bad") : n.role === "candidate" ? colour("vote") : leads ? colour("accent") : colour("ink-3");
+  draw.lineWidth = n.role === "candidate" ? 4 : 2;
+  draw.setLineDash(down ? [5, 4] : []);
+  draw.beginPath(); draw.arc(x, y, NODE, 0, 2 * Math.PI); draw.fill(); draw.stroke();
+  draw.setLineDash([]);
+  draw.fillStyle = leads ? "#fff" : colour("ink");
+  draw.font = `700 17px ${colour("sans")}`;
+  draw.fillText(n.id, x, y - 7);
+  draw.font = `11px ${colour("sans")}`;
+  draw.fillText(n.role, x, y + 11);
+  draw.globalAlpha = 1;
+}
+
+// A message between its ends, by when it was sent and arrives, each way to its own side of the link.
+function message(m, colour) {
+  const [p, q] = [place(m.from), place(m.to)];
+  const way = Math.min(1, Math.max(0, (state.now - m.sent) / (m.arrives - m.sent)));
+  const length = Math.hypot(q.x - p.x, q.y - p.y), side = { x: -(q.y - p.y) / length * 5, y: (q.x - p.x) / length * 5 };
+  const gone = m.lost && way > 0.5, at = gone ? 0.5 : way;
+  const x = p.x + (q.x - p.x) * at + side.x, y = p.y + (q.y - p.y) * at + side.y;
+  if (gone) {
+    draw.globalAlpha = 2 - 2 * way;
+    draw.strokeStyle = colour("bad"); draw.lineWidth = 2.5;
+    draw.beginPath(); draw.moveTo(x - 5, y - 5); draw.lineTo(x + 5, y + 5); draw.moveTo(x + 5, y - 5); draw.lineTo(x - 5, y + 5); draw.stroke();
+    draw.globalAlpha = 1;
+    return;
+  }
+  draw.fillStyle = colour(m.kind === "other" ? "heartbeat" : m.kind);
+  draw.beginPath(); draw.arc(x, y, m.kind === "heartbeat" ? 3.5 : m.kind === "snapshot" ? 7 : 5, 0, 2 * Math.PI); draw.fill();
+}
+
+const links = () => state.nodes.flatMap((a) => state.nodes.filter((b) => b.id > a.id).map((b) => [a.id, b.id]));
+
+// What's under the pointer: a node, or the nearest link within reach.
+function under(event) {
+  const box = canvas.getBoundingClientRect();
+  const at = { x: (event.clientX - box.left) * WIDTH / box.width, y: (event.clientY - box.top) * HEIGHT / box.height };
+  const hit = state.nodes.find((n) => Math.hypot(place(n.id).x - at.x, place(n.id).y - at.y) <= NODE + 4);
+  if (hit) return { node: hit.id };
+  let nearest = { distance: 10 };
+  for (const [a, b] of links()) {
+    const [p, q] = [place(a), place(b)], [dx, dy] = [q.x - p.x, q.y - p.y];
+    const t = Math.min(1, Math.max(0, ((at.x - p.x) * dx + (at.y - p.y) * dy) / (dx * dx + dy * dy)));
+    const distance = Math.hypot(p.x + t * dx - at.x, p.y + t * dy - at.y);
+    if (distance < nearest.distance) nearest = { distance, link: [a, b] };
+  }
+  return nearest;
+}
+
+function buttons() {
+  setText($("play"), playing ? "Pause" : "Play");
+  $("play").disabled = failed;
+  $("step").disabled = playing || failed;
+}
+
+function frame(time) {
+  const elapsed = Math.min(time - last, MAX_FRAME_MS);
+  last = time;
+  if (playing && !failed) {
+    carry += elapsed * 1000 * Number($("speed").value);
+    const micros = Math.floor(carry);
+    carry -= micros;
+    if (micros > 0) { runTo(state.now + micros); render(); }
+  }
+  requestAnimationFrame(frame);
+}
+
+canvas.onclick = (event) => {
+  const { node: id, link } = under(event);
+  if (id) toggle(id);
+  else if (link) act(LINK, ...link);
+};
+canvas.onmousemove = (event) => {
+  const { node: id, link } = under(event);
+  canvas.style.cursor = id || link ? "pointer" : "";
+  const title = id ? `${node(id).role === "down" ? "Start" : "Crash"} node ${id}` : link ? `${state.cuts.some((c) => String(c) === String(link)) ? "Mend" : "Cut"} link ${link.join("–")}` : "";
+  if (canvas.title !== title) canvas.title = title;
+};
+$("play").onclick = () => { playing = !playing; buttons(); };
+$("step").onclick = () => { runTo(state.now + STEP_MICROS); render(); };
+$("again").onclick = () => begin(run.seed, run.nodes, run.done.concat(run.ahead));
+$("fresh").onclick = () => begin(randomSeed(), Number($("nodes").value));
+$("nodes").onchange = () => begin(run.seed, Number($("nodes").value));
+$("share").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(location.href);
+    setText($("share"), "Copied");
+  } catch {
+    setText($("share"), "Copy it from the address bar");
+  }
+  setTimeout(() => setText($("share"), "Copy link"), 1500);
+};
+$("crash-leader").onclick = () => act(CRASH, state.leader);
+$("transfer").onclick = () => act(TRANSFER);
+$("snapshot").onclick = () => act(SNAPSHOT);
+$("heal").onclick = () => act(MEND);
+$("chaos").onchange = () => act(CHAOS, Number($("chaos").checked));
+for (const [id, op] of [["rate", RATE], ["loss", LOSS], ["jitter", JITTER]]) {
+  $(id).oninput = render;
+  $(id).onchange = () => act(op, Number($(id).value));
+}
+addEventListener("resize", render);
+addEventListener("hashchange", () => begin(...linked()));
+
+try {
+  module = await WebAssembly.compileStreaming(fetch("simulator.wasm"));
+  begin(...linked());
+  requestAnimationFrame((time) => { last = time; frame(time); });
+} catch (error) {
+  fail(`The simulator didn't load: ${error.message}. It needs WebAssembly, and a page opened over HTTP, not from a file.`);
+}
+</script>
+</body>
+</html>

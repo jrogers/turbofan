@@ -338,3 +338,84 @@ fn a_rolling_upgrade_activates_the_new_version() {
     cluster.send(alice, "after").unwrap();
     assert!(cluster.run_until(Duration::from_secs(2), |c| c.client(alice).unacked() == 0));
 }
+
+/// A node's log as [`Cluster::entries`] shows it: written entries durable, those proposed since not
+/// yet, and, once it crashes, only what was written.
+#[test]
+fn a_nodes_entries_show_which_are_durable() {
+    let mut cluster = Builder::new(1).write_latency(5 * MS).build(|_| Tally::default());
+    let client = cluster.connect("a").unwrap();
+    cluster.run_for(100 * MS);
+    let id = NodeId(1);
+    let before = cluster.entries(id, 100);
+    assert!(before.iter().all(|e| e.durable));
+    assert_eq!(before.last().unwrap().index, cluster.raft(id).unwrap().last_index());
+    cluster.send(client, "m").unwrap();
+    cluster.run_for(MS);
+    let proposed = cluster.entries(id, 100);
+    assert_eq!(proposed[..before.len()], before);
+    assert_eq!(proposed.len(), before.len() + 1);
+    assert!(!proposed.last().unwrap().durable);
+    assert_eq!(cluster.entries(id, 2), proposed[proposed.len() - 2..]);
+    cluster.crash(id);
+    assert!(cluster.raft(id).is_none());
+    assert_eq!(cluster.entries(id, 100), before);
+}
+
+/// Messages on their way have their ends and times, and one sent over a cut link is lost.
+#[test]
+fn messages_in_flight_are_seen_on_their_way() {
+    let mut cluster = Builder::new(2).network_latency(10 * MS).build(|_| Tally::default());
+    let client = cluster.connect("a").unwrap();
+    cluster.run_for(200 * MS);
+    let leader = cluster.leader().unwrap();
+    let follower = NodeId(3 - leader.0);
+    cluster.send(client, "m").unwrap();
+    let sent = cluster.now();
+    let asked = |m: &InFlight<'_>| matches!(decode(m.frame), wire::Decoded::Message(_));
+    let message = cluster.in_flight().find(asked).expect("on its way");
+    assert_eq!((message.from, message.to), (End::Client(client), End::Node(leader)));
+    assert_eq!((message.sent, message.arrives, message.lost), (sent, sent + 10 * MS, false));
+    cluster.run_for(11 * MS);
+    let append = |m: &InFlight<'_>| matches!(decode(m.frame), wire::Decoded::AppendEntries(a) if a.count() > 0);
+    let message = cluster.in_flight().find(append).expect("the leader passes it on");
+    assert_eq!((message.from, message.to, message.lost), (End::Node(leader), End::Node(follower), false));
+
+    cluster.set_cut(leader, follower, true);
+    assert!(cluster.is_cut(leader, follower) && cluster.is_cut(follower, leader));
+    cluster.run_for(30 * MS);
+    cluster.send(client, "n").unwrap();
+    cluster.run_for(11 * MS);
+    assert!(cluster.in_flight().find(append).expect("sent all the same").lost);
+    assert!(cluster.service(follower).unwrap().messages.len() < 2);
+    cluster.set_cut(leader, follower, false);
+    assert!(!cluster.is_cut(leader, follower) && !cluster.is_cut(follower, leader));
+    assert!(cluster.run_until(Duration::from_secs(5), |c| c.service(follower).unwrap().messages.len() == 2));
+}
+
+/// About as many are lost as asked, others late by up to the jitter; with neither, none.
+#[test]
+fn faults_lose_and_delay_messages_between_nodes() {
+    let mut cluster = Builder::new(3).network_latency(10 * MS).build(|_| Tally::default());
+    let observe = |cluster: &mut Cluster<Tally>| {
+        let (mut seen, mut lost, mut late) = (BTreeSet::new(), 0, BTreeSet::new());
+        for _ in 0..4000 {
+            cluster.run_for(5 * MS);
+            for m in cluster.in_flight().filter(|m| matches!((m.from, m.to), (End::Node(_), End::Node(_)))) {
+                if seen.insert(m.id) {
+                    lost += usize::from(m.lost);
+                    late.insert(m.arrives - m.sent);
+                }
+            }
+        }
+        (lost * 100 / seen.len(), *late.first().unwrap(), *late.last().unwrap())
+    };
+    assert_eq!(observe(&mut cluster), (0, 10 * MS, 10 * MS));
+    cluster.set_faults(20, 30 * MS);
+    let (lost, soonest, latest) = observe(&mut cluster);
+    assert!((15..=25).contains(&lost), "{lost}% lost");
+    assert!(soonest < 12 * MS && latest > 38 * MS && latest <= 40 * MS, "{soonest:?} to {latest:?}");
+    cluster.set_faults(0, Duration::ZERO);
+    cluster.run_for(100 * MS);
+    assert_eq!(observe(&mut cluster), (0, 10 * MS, 10 * MS));
+}

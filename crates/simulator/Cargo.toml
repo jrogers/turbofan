@@ -1,0 +1,21 @@
+[package]
+name = "turbofan-simulator"
+description = "The website's simulator: a cluster in the browser, as WebAssembly"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+# Part of the website (site/simulator.html), built by scripts/site.sh.
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+# No examples in its docs: it's called from the page.
+doctest = false
+
+[dependencies]
+turbofan = { path = "../turbofan", features = ["testing"] }
+
+[lints]
+workspace = true

@@ -12,10 +12,12 @@ flowchart LR
     sbe[turbofan-sbe<br/>SBE codegen and runtime]
     cluster[turbofan<br/>the framework]
     fuzz[turbofan/fuzz]
+    simulator[turbofan-simulator<br/>the website's, WebAssembly]
     service[a service, in its own repository:<br/>an order book, say]
 
     sbe -- "build.rs: cluster.xml" --> cluster
     cluster --> fuzz
+    cluster --> simulator
     cluster -. "dependency" .-> service
     sbe -. "its build.rs: its schema" .-> service
 ```
@@ -25,7 +27,9 @@ schemas in a `build.rs`, and is also the runtime those codecs call. `turbofan` i
 reusable core: Raft, client sessions, the disk and the network. It knows nothing of what a
 service does: a service's messages are opaque bytes to it. Services live in repositories of their
 own, depending on both crates. Here, `examples/counter.rs` is a service small enough to read whole. The fuzz crate sits
-outside the workspace, with a lock file of its own.
+outside the workspace, with a lock file of its own. `crates/simulator`, unpublished, is the website's
+[simulator](https://jrogers.github.io/turbofan/simulator.html): the in-memory cluster (`testing`) as WebAssembly,
+which builds without the driver and anything else on tokio.
 
 ## Layers
 

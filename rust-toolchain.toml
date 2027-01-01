@@ -4,3 +4,5 @@
 [toolchain]
 channel = "stable"
 components = ["rustfmt", "clippy"]
+# The website's simulator (crates/simulator).
+targets = ["wasm32-unknown-unknown"]

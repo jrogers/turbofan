@@ -27,6 +27,8 @@
 //! two nodes. The simulation (`tests/sim.rs`) does those, to test the framework; this is for
 //! testing a service on it.
 
+mod view;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
@@ -40,6 +42,10 @@ use crate::node::{ConnId, Node, SaveSnapshot, Service, SessionId};
 use crate::pipeline::{Batch, Pipeline};
 use crate::raft::{self, Entries, MAX_MEMBERS, MAX_READ_BYTES, Member, NodeId, Persist, Snapshot, SnapshotRead};
 use crate::{NodeConfig, snapshot, wire};
+
+// For the website's simulator (crates/simulator): not part of the API.
+#[doc(hidden)]
+pub use view::{End, Entry, InFlight};
 
 /// The most client events a client holds before the test takes them ([`Cluster::events`]): a
 /// test that never does would otherwise grow them without end.
@@ -134,6 +140,7 @@ impl Builder {
             nodes: members.iter().map(|m| (m.id, TestNode::default())).collect(),
             members,
             cut: BTreeSet::new(),
+            faults: view::Faults::new(self.seed),
             clients: Vec::new(),
             conns: BTreeMap::new(),
             next_conn: 1,
@@ -160,13 +167,15 @@ pub struct Cluster<S> {
     network_latency: u64,
     write_latency: u64,
     now: u64,
-    /// What happens next, by when, then the order it was scheduled in.
-    events: BTreeMap<(u64, u64), Scheduled>,
+    /// What happens next, by when, then the order it was scheduled in; each with when that was.
+    events: BTreeMap<(u64, u64), (u64, Scheduled)>,
     next_event: u64,
     nodes: BTreeMap<NodeId, TestNode<S>>,
     members: Vec<Member>,
     /// Pairs of nodes that can't reach each other, each way round.
     cut: BTreeSet<(NodeId, NodeId)>,
+    /// Messages between nodes lost, or late: none, unless asked for.
+    faults: view::Faults,
     clients: Vec<TestClient>,
     conns: BTreeMap<ConnId, Conn>,
     next_conn: ConnId,
@@ -195,7 +204,7 @@ impl<S: Service> Cluster<S> {
         while let Some((&(at, seq), _)) = self.events.first_key_value()
             && at <= end
         {
-            let event = self.events.remove(&(at, seq)).expect("just seen");
+            let (_, event) = self.events.remove(&(at, seq)).expect("just seen");
             self.now = at;
             self.handle(event);
         }
@@ -211,7 +220,7 @@ impl<S: Service> Cluster<S> {
                 self.now = end;
                 return false;
             };
-            let event = self.events.remove(&(at, seq)).expect("just seen");
+            let (_, event) = self.events.remove(&(at, seq)).expect("just seen");
             self.now = at;
             self.handle(event);
         }
@@ -517,6 +526,7 @@ impl<S: Service> Cluster<S> {
                 node.on_peer(from, &decode(&frame), now);
                 self.flush(to);
             }
+            Scheduled::Lost { .. } => {}
             Scheduled::Tick(id) => {
                 self.nodes.get_mut(&id).expect("a member").tick_at = None;
                 let now = self.now;
@@ -621,9 +631,10 @@ impl<S: Service> Cluster<S> {
     }
 
     fn send_peer(&mut self, from: NodeId, to: NodeId, frame: raft::Frame) {
-        if !self.cut.contains(&(from, to)) {
-            self.schedule(self.network_latency, Scheduled::Deliver { from, to, frame });
-        }
+        let (lost, late) = self.faults.draw();
+        let lost = lost || self.cut.contains(&(from, to));
+        let event = if lost { Scheduled::Lost { from, to, frame } } else { Scheduled::Deliver { from, to, frame } };
+        self.schedule(self.network_latency + late, event);
     }
 
     /// Sends on a connection, in order behind what it already carries.
@@ -739,7 +750,7 @@ impl<S: Service> Cluster<S> {
 
     fn schedule(&mut self, after: u64, event: Scheduled) {
         assert!(self.events.len() < MAX_QUEUED_EVENTS, "a storm of messages at {:?}", Duration::from_nanos(self.now));
-        self.events.insert((self.now + after, self.next_event), event);
+        self.events.insert((self.now + after, self.next_event), (self.now, event));
         self.next_event += 1;
     }
 }
@@ -757,6 +768,12 @@ impl<S> fmt::Debug for Cluster<S> {
 
 enum Scheduled {
     Deliver {
+        from: NodeId,
+        to: NodeId,
+        frame: raft::Frame,
+    },
+    /// A message that never arrives, kept until it would have: for who watches it on its way.
+    Lost {
         from: NodeId,
         to: NodeId,
         frame: raft::Frame,
