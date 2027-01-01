@@ -11,9 +11,9 @@
 //! clients, members, operations, upgrades and performance.
 //!
 //! Semver covers what these docs show, with the `tls` and `testing` features. The core and its
-//! storage (`raft`, `node`, `log`, `meta`, `pipeline`, `snapshot`, `codec` and `wire`) are public
-//! for the simulation, the fuzz targets and the benchmark, but hidden here and not covered: they
-//! may change in any release. What a service needs of them is re-exported at the root.
+//! storage (`raft`, `node`, `log`, `meta`, `pipeline`, `snapshot`, `storage`, `codec` and `wire`)
+//! are public for the simulation, the fuzz targets and the benchmark, but hidden here and not
+//! covered: they may change in any release. What a service needs of them is re-exported at the root.
 #![cfg_attr(
     target_family = "wasm",
     allow(dead_code, unused_imports, reason = "what only the driver, which isn't built, calls")
@@ -78,6 +78,9 @@ pub mod pipeline;
 pub mod raft;
 #[doc(hidden)]
 pub mod snapshot;
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub mod storage;
 
 #[cfg(not(target_family = "wasm"))]
 pub use cli::{run, run_with};

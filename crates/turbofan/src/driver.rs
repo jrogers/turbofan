@@ -14,7 +14,7 @@
 //! knows the members. A frame that can't be sent (the peer is down or
 //! slow) is dropped, and Raft sends it again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -33,12 +33,12 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use crate::codec::{self, MAGIC, MAX_FRAME_BYTES};
 pub use crate::log::Fsync;
-use crate::log::Log;
 use crate::meta::MetaFile;
 use crate::metrics;
 use crate::node::{self, ConnId, Node, Service};
 use crate::pipeline::{self, Pipeline};
-use crate::raft::{Election, Entries, Frame, MAX_READ_BYTES, Member, NodeId, Persist, Role, SnapshotRead};
+use crate::raft::{Election, Frame, Member, NodeId, Persist, Role};
+use crate::storage::{Done, Storage};
 use crate::tls::{self, NodeTls};
 use crate::{snapshot, wire};
 
@@ -861,127 +861,6 @@ fn decode(frame: &[u8]) -> wire::Decoded<'_> {
     codec::decode_frame(frame).ok().flatten().expect("connection tasks pass only whole, valid frames").0
 }
 
-/// The log, the meta file and the snapshot directory.
-#[derive(Debug)]
-struct Storage {
-    dir: PathBuf,
-    log: Log,
-    meta: MetaFile,
-    snapshots: PathBuf,
-    /// [`node::Config::snapshots_kept`].
-    snapshots_kept: usize,
-}
-
-impl Storage {
-    /// Opens a node's durable state, keeping `window_bytes` of the log's records in memory.
-    #[allow(clippy::type_complexity, reason = "the four parts of a node's durable state")]
-    fn open(
-        dir: &Path,
-        fsync: Fsync,
-        window_bytes: usize,
-    ) -> io::Result<(Self, crate::meta::Meta, Option<(crate::raft::Snapshot, impl io::Read + use<>)>, Entries)> {
-        let snapshots = dir.join("snapshots");
-        crate::log::create_dir_durably(&snapshots)?;
-        // A node killed between renaming a snapshot into place and syncing that left it to be lost
-        // with the power, and the log is about to be compacted, or reset, to go on from it.
-        crate::log::sync_dir(&snapshots)?;
-        let snapshot = snapshot::load(&snapshots)?;
-        let mut entries = Entries::default();
-        let mut log = Log::open(&dir.join("log"), fsync, |record| entries.recover(record, window_bytes))?;
-        log.resume(snapshot.as_ref().map(|(s, _)| (s.index, s.term)), &mut entries)?;
-        let (meta_file, meta) = MetaFile::open(&dir.join("meta"))?;
-        Ok((Self { dir: dir.to_owned(), log, meta: meta_file, snapshots, snapshots_kept: 1 }, meta, snapshot, entries))
-    }
-
-    /// Writes `batches` in order, each one's reads and captures after its operations, then syncs.
-    /// Returns the records and snapshot chunks read, a read that an earlier batch asked for once,
-    /// and the answers to the captures.
-    ///
-    /// Appends running on from one batch to the next are written together: a leader gives a
-    /// small batch nearly every turn, and a write of hundreds, each its own syscall, took far
-    /// longer than its sync.
-    fn write(&mut self, batches: &[pipeline::Batch]) -> io::Result<Done> {
-        let (mut reads, mut chunks, mut captured) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut froms, mut offsets) = (HashSet::new(), HashSet::new());
-        let mut appends = Vec::new();
-        for batch in batches {
-            for op in &batch.persist {
-                if let Persist::Append(records) = op {
-                    appends.extend_from_slice(records);
-                } else {
-                    self.append(&mut appends)?;
-                    self.apply(op)?;
-                }
-            }
-            if !batch.reads.is_empty() || !batch.snapshot_reads.is_empty() || !batch.captures.is_empty() {
-                self.append(&mut appends)?;
-            }
-            for &from in &batch.reads {
-                if froms.insert(from) {
-                    reads.push(self.log.read(from, MAX_READ_BYTES)?);
-                }
-            }
-            for &read @ SnapshotRead { index, offset } in &batch.snapshot_reads {
-                if offsets.insert(read) {
-                    chunks.push((index, offset, snapshot::read(&self.snapshots, index, offset, MAX_READ_BYTES)?));
-                }
-            }
-            captured.extend(batch.captures.iter().map(|c| (c.conn, self.capture(c))));
-        }
-        self.append(&mut appends)?;
-        self.log.sync()?;
-        Ok((reads, chunks, captured))
-    }
-
-    /// Makes `capture`, and answers it: a capture that fails is refused, saying why.
-    fn capture(&self, capture: &node::Capture) -> Vec<u8> {
-        let (refused, snapshot_index, detail) = match crate::capture::make(&self.dir, &self.log, capture.to) {
-            Ok((dir, snapshot)) => (0, snapshot, dir.display().to_string()),
-            Err(e) => (1, 0, format!("capture: {e}")),
-        };
-        // A path or an error, far shorter than a payload: cut to fit, should one not be.
-        let detail = &detail.as_bytes()[..detail.len().min(codec::MAX_PAYLOAD_BYTES)];
-        let mut frame = Vec::new();
-        let (request_id, to) = (capture.request_id, capture.to);
-        let captured = wire::Captured { request_id, refused, snapshot_index, to, detail };
-        codec::encode_frame(&captured, &mut frame).expect("a payload's length fits");
-        frame
-    }
-
-    /// Writes the `records` gathered so far, if any, and empties them.
-    fn append(&mut self, records: &mut Vec<u8>) -> io::Result<()> {
-        if !records.is_empty() {
-            self.log.append(records)?;
-            records.clear();
-        }
-        Ok(())
-    }
-
-    fn apply(&mut self, op: &Persist) -> io::Result<()> {
-        match op {
-            Persist::Meta(meta) => self.meta.save(*meta)?,
-            Persist::Append(records) => self.log.append(records)?,
-            Persist::TruncateFrom(index) => self.log.truncate_from(*index)?,
-            Persist::Trust => self.log.trust()?,
-            Persist::Compact { log, snapshot } => {
-                self.log.compact_to(*log)?;
-                snapshot::remove_older(&self.snapshots, *snapshot, self.snapshots_kept)?;
-            }
-            Persist::SnapshotChunk { offset, bytes, .. } => snapshot::write_chunk(&self.snapshots, *offset, bytes)?,
-            Persist::InstallSnapshot { snapshot, replace_log } => {
-                snapshot::install(&self.snapshots, snapshot, true)?;
-                snapshot::remove_older(&self.snapshots, snapshot.index, self.snapshots_kept)?;
-                if *replace_log {
-                    self.log.reset(snapshot.index + 1)?;
-                } else {
-                    self.log.compact_to(snapshot.index)?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Appends of at most this many bytes, unsynced, are written on the node's task. A bigger
 /// write goes to a blocking thread, the node building its next batch meanwhile. One message in
 /// flight writes ~100 bytes: inline, a commit was 11 µs sooner at p50 (25 at p99). Under load,
@@ -1014,10 +893,6 @@ struct Written {
     storage: Storage,
     done: io::Result<Done>,
 }
-
-/// What a write read: records, snapshot chunks (index, offset, bytes), and the answers to
-/// captures, for admin connections.
-type Done = (Vec<Vec<u8>>, Vec<(u64, u64, Vec<u8>)>, Vec<(ConnId, Vec<u8>)>);
 
 /// How far the clock is slewed toward the wall clock: up to this many parts per million faster
 /// or slower than the monotonic clock, as NTP slews.
@@ -1616,11 +1491,8 @@ async fn dial_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A batch of `persist` and nothing to read.
-    fn batch(persist: Vec<Persist>) -> pipeline::Batch {
-        pipeline::Batch { persist, reads: Vec::new(), snapshot_reads: Vec::new(), captures: Vec::new() }
-    }
+    use crate::raft::SnapshotRead;
+    use crate::storage::tests::{batch, records};
 
     /// Interleaved connections' frames are joined by connection, each in order, and a join stops
     /// short of a frame's limit: what follows starts the next, sent after it.
@@ -1662,142 +1534,6 @@ mod tests {
         let mut capture = appends(100);
         capture.captures.push(node::Capture { conn: 1, request_id: 1, to: 1 });
         assert!(!writes_inline(Fsync::Never, &[capture]));
-    }
-
-    /// Appends from several batches are written together, and a batch's read still sees every
-    /// append before it, its own included.
-    #[test]
-    fn a_writes_appends_are_joined_and_read_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut storage, ..) = Storage::open(dir.path(), Fsync::Never, usize::MAX).unwrap();
-        let append = |index| {
-            let mut records = Vec::new();
-            crate::codec::Record { term: 1, index, payload: b"x" }.encode_into(&mut records);
-            let (reads, snapshot_reads, captures) = (Vec::new(), Vec::new(), Vec::new());
-            pipeline::Batch { persist: vec![Persist::Append(records)], reads, snapshot_reads, captures }
-        };
-        let read = pipeline::Batch { reads: vec![1], ..append(3) };
-        let (reads, ..) = storage.write(&[append(1), append(2), read, append(4)]).unwrap();
-        let indices: Vec<u64> = crate::codec::records(&reads[0]).map(|r| r.unwrap().index).collect();
-        assert_eq!(indices, [1, 2, 3], "the read follows its own batch's append, not the next");
-        assert_eq!(storage.log.next_index(), 5);
-    }
-
-    /// Records of `term` at `indices`, whose payload is the term.
-    fn records(term: u64, indices: std::ops::RangeInclusive<u64>) -> Vec<u8> {
-        let mut records = Vec::new();
-        for index in indices {
-            crate::codec::Record { term, index, payload: &term.to_le_bytes() }.encode_into(&mut records);
-        }
-        records
-    }
-
-    /// The `(index, term)` of each record in `bytes`.
-    fn terms(bytes: &[u8]) -> Vec<(u64, u64)> {
-        crate::codec::records(bytes).map(|r| r.unwrap()).map(|r| (r.index, r.term)).collect()
-    }
-
-    /// A follower whose log a new leader's replaces from an index on has the leader's records
-    /// there, and its own before: appends gathered from the batches before are written before the
-    /// truncation, those after it after, and a restart finds the same.
-    #[test]
-    fn a_truncation_falls_between_the_appends_around_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut storage, ..) = Storage::open(dir.path(), Fsync::EachBatch, usize::MAX).unwrap();
-        let replaced = batch(vec![Persist::TruncateFrom(3), Persist::Append(records(2, 3..=3))]);
-        storage.write(&[batch(vec![Persist::Append(records(1, 1..=4))]), replaced]).unwrap();
-        let expected = [(1, 1), (2, 1), (3, 2)];
-        assert_eq!(terms(&storage.log.read(1, usize::MAX).unwrap()), expected);
-        drop(storage);
-
-        let (mut storage, ..) = Storage::open(dir.path(), Fsync::EachBatch, usize::MAX).unwrap();
-        assert_eq!(storage.log.next_index(), 4);
-        assert_eq!(terms(&storage.log.read(1, usize::MAX).unwrap()), expected, "after a restart");
-    }
-
-    /// A log in doubt is still in doubt after a restart, until the node says to trust it: then it
-    /// isn't, nor after the next.
-    #[test]
-    fn a_log_trusted_is_not_in_doubt_after_a_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let open = || Storage::open(dir.path(), Fsync::EachBatch, usize::MAX).unwrap().0;
-        drop(open());
-        std::fs::write(dir.path().join("log/00000000000000000001.log"), [0; 40]).unwrap();
-        assert!(open().log.in_doubt());
-        let mut storage = open();
-        assert!(storage.log.in_doubt(), "still, after a restart");
-        storage.write(&[batch(vec![Persist::Trust])]).unwrap();
-        assert!(!storage.log.in_doubt());
-        drop(storage);
-        assert!(!open().log.in_doubt(), "nor after a restart");
-    }
-
-    /// A leader's snapshot that the log goes on from, agreeing with it, leaves the records after
-    /// it, dropping only the segments it covers and the older snapshot; one that replaces the log
-    /// leaves no records. Either way the snapshot is what a restart loads.
-    #[test]
-    fn a_snapshot_installed_keeps_the_log_after_it_unless_it_replaces_it() {
-        for replace_log in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let snapshots = dir.path().join("snapshots");
-            drop(Storage::open(dir.path(), Fsync::Never, usize::MAX).unwrap());
-            // A segment a record.
-            let mut log = Log::open_simulated(&dir.path().join("log"), 1, Vec::new(), |_| {}).unwrap();
-            log.append(&records(1, 1..=5)).unwrap();
-            drop(log);
-            let save = |dir: &Path, index| {
-                let writer: node::SnapshotWriter = Box::new(|out| out.write_all(b"state"));
-                snapshot::save(dir, index, 1, Vec::new(), writer, false).unwrap()
-            };
-            save(&snapshots, 1);
-            let leaders = save(tempfile::tempdir().unwrap().path(), 3);
-
-            let (mut storage, ..) = Storage::open(dir.path(), Fsync::EachBatch, usize::MAX).unwrap();
-            let chunk = |offset, bytes: &[u8]| Persist::SnapshotChunk { index: 3, offset, bytes: bytes.to_vec() };
-            let install = Persist::InstallSnapshot { snapshot: leaders.clone(), replace_log };
-            storage.write(&[batch(vec![chunk(0, b"sta"), chunk(3, b"te")]), batch(vec![install])]).unwrap();
-            let next_index = if replace_log { 4 } else { 6 };
-            // Before a restart too, which resets a log that disagrees with the snapshot.
-            assert_eq!(storage.log.next_index(), next_index);
-            drop(storage);
-
-            let (mut storage, _, loaded, _) = Storage::open(dir.path(), Fsync::EachBatch, usize::MAX).unwrap();
-            let (loaded, mut state) = loaded.expect("installed");
-            assert_eq!(loaded, leaders);
-            assert_eq!(io::read_to_string(&mut state).unwrap(), "state");
-            let segment = |first: u64| dir.path().join(format!("log/{first:020}.log")).exists();
-            assert_eq!([1, 2, 3].map(segment), [false; 3], "covered by the snapshot");
-            assert_eq!(std::fs::read_dir(&snapshots).unwrap().count(), 1, "the older snapshot removed");
-            assert_eq!(storage.log.next_index(), next_index, "after a restart");
-            if !replace_log {
-                assert_eq!(terms(&storage.log.read(4, 0).unwrap()), [(4, 1)]);
-                assert_eq!(terms(&storage.log.read(5, 0).unwrap()), [(5, 1)]);
-            }
-        }
-    }
-
-    /// A capture in a batch sees the batch's appends, and starts after the snapshot: here a log
-    /// that holds nothing before it.
-    #[test]
-    fn a_capture_sees_its_batchs_appends() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut storage, ..) = Storage::open(dir.path(), Fsync::Never, usize::MAX).unwrap();
-        snapshot::save(&dir.path().join("snapshots"), 3, 1, Vec::new(), Box::new(|_| Ok(())), false).unwrap();
-        storage.log.reset(4).unwrap();
-        let mut records = Vec::new();
-        for index in [4, 5] {
-            crate::codec::Record { term: 1, index, payload: b"x" }.encode_into(&mut records);
-        }
-        let capture = node::Capture { conn: 9, request_id: 1, to: 5 };
-        let (reads, snapshot_reads) = (Vec::new(), Vec::new());
-        let batch =
-            pipeline::Batch { persist: vec![Persist::Append(records)], reads, snapshot_reads, captures: vec![capture] };
-        let (.., captured) = storage.write(&[batch]).unwrap();
-        let (conn, frame) = &captured[0];
-        let Some((wire::Decoded::Captured(m), _)) = codec::decode_frame(frame).unwrap() else { panic!() };
-        let detail = String::from_utf8_lossy(m.detail()).into_owned();
-        assert_eq!((*conn, m.refused(), m.snapshot_index(), m.to()), (9, 0, 3, 5), "{detail}");
-        assert!(Path::new(&detail).join("log").join(format!("{:020}.log", 4)).exists());
     }
 
     /// An unreachable peer is dialled less and less often, but at least once a [`MAX_REDIAL`].

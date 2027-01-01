@@ -40,7 +40,7 @@ The cluster is built in layers, each tested on its own:
 | Wire | `schema/cluster.xml`, `codec.rs` | Every message between nodes, clients and operators, and every log entry, as SBE; frames (a `u32` length, then a message) and log records (length, checksum, term, index, payload). |
 | Raft | `raft/`: `election`, `replication`, `membership`, `snapshots`, `entries`, `reads` | Sans-IO Raft over opaque records: pre-vote elections, replication, commit, membership changes, leadership transfer, snapshots sent to followers, reads confirmed without the log. |
 | Node | `node/`: `sessions`, `ring`, `apply`, `queries`, `state`, `admin`, `service` | Raft plus what the log means: client sessions, de-duplication, egress rings, timers, the service's own proposals, queries, admin requests, all carried out on a `Service`. |
-| Storage | `log.rs`, `meta.rs`, `snapshot.rs` | The log in segment files, the term and vote in two alternating slots, snapshot files written whole or not at all. |
+| Storage | `storage.rs`: `log.rs`, `meta.rs`, `snapshot.rs` | Opens what a node has on disk and carries out its writes, for the driver and the simulation both: the log in segment files, the term and vote in two alternating slots, snapshot files written whole or not at all. |
 | Driver | `driver.rs` | Runs a `Node` on tokio: listeners for peers, clients and operators, the disk on blocking threads, the batch loop. |
 | Capture | `capture.rs` | A node's snapshot and log from it to its commit index, made by the driver when asked; and replayed offline through a `Node` that isn't running Raft. |
 | Client | `client.rs`, `remote.rs` | A sans-IO gateway session (`Client`) that finds the leader and keeps a session across failovers, run over TCP by `ClusterClient`; operators' requests. |
@@ -68,7 +68,7 @@ nanoseconds; outputs are taken back as plain data. For a `Node`:
 So every decision is in `raft/` and `node/`, tested without sockets, and simulated
 (`tests/sim.rs`) by a harness that drives the same `Node` over a model network and real files.
 How a driver carries out the outputs, what goes at once and what waits for which write, is in
-`pipeline.rs`, which the driver and the simulation both run. The driver decides only when to call
+`pipeline.rs`, and what a write does on disk in `storage.rs`; the driver and the simulation both run them. The driver decides only when to call
 them, and does the IO.
 
 The service sees only what the log gives it. Time is the leader's clock, recorded in each entry

@@ -15,7 +15,7 @@
 //! a full one's do, for up to a second, the node stopping at each and started again, its write made
 //! in part, or whole but not synced, or its snapshot unsaved; what a process killed, or whose sync
 //! failed, left in the page cache alone, which a power loss would take: a node started again must
-//! make all it reads of its log and meta durable before it relies on it, and by writing it again,
+//! make all it reads of its log, meta and snapshots durable before it relies on it, and by writing it again,
 //! as after a failed sync the disk's older bytes may come back once it's read; and log records and snapshot files
 //! rotting on disk; nodes paused, as a long garbage collection or a stalled VM pauses a process, the
 //! leader often, then resumed to everything that reached them meanwhile, a leader by then perhaps
@@ -91,11 +91,12 @@ use std::time::Duration;
 use turbofan::client::{self, Client};
 use turbofan::codec::{self, Record};
 use turbofan::driver::Slewed;
-use turbofan::log::{DirChange, Log, MAX_SEGMENT_BYTES, filler, is_filler};
+use turbofan::log::{DirChange, MAX_SEGMENT_BYTES, filler, is_filler};
 use turbofan::meta::{Meta, MetaFile, OnDisk};
 use turbofan::node::{self, ConnId, Node, SaveSnapshot};
 use turbofan::pipeline::{Batch, Pipeline};
-use turbofan::raft::{Entries, MAX_MEMBERS, MAX_READ_BYTES, Member, NodeId, Persist, Role, Snapshot, SnapshotRead};
+use turbofan::raft::{Entries, MAX_MEMBERS, MAX_READ_BYTES, Member, NodeId, Persist, Role, Snapshot};
+use turbofan::storage::{Simulated, Storage};
 use turbofan::{CloseReason, Ctx, Service, SessionId, SnapshotWriter, driver, snapshot};
 
 const MS: u64 = 1_000_000;
@@ -184,6 +185,7 @@ fn simulate() {
         assert!(covered.syncs_failed > 0, "no sync failed");
         assert!(covered.snapshots_failed > 0, "no snapshot failed to save");
         assert!(covered.unsynced_metas > 0, "no node started again on a term it hadn't synced");
+        assert!(covered.unsynced_snapshots > 0, "no node started again on a snapshot it hadn't synced");
         assert!(covered.unsynced_dirs > 0, "no node started again on a log's directory it hadn't synced");
         assert!(covered.evicted > 0, "no node started again on records a failed sync left");
         assert!(covered.failed_again > 0, "no node met a full disk again");
@@ -248,9 +250,10 @@ struct Coverage {
     writes_cut_short: u64,
     syncs_failed: u64,
     snapshots_failed: u64,
-    /// Saves of the meta written but not synced, and logs opened with changes to their directory
+    /// Saves of the meta, and snapshots, written but not synced, and logs opened with changes to their directory
     /// that weren't, or records a failed sync left in the page cache.
     unsynced_metas: u64,
+    unsynced_snapshots: u64,
     unsynced_dirs: u64,
     evicted: u64,
     /// Nodes that, started again, failed again on the same full disk.
@@ -294,6 +297,7 @@ impl Coverage {
         self.syncs_failed += other.syncs_failed;
         self.snapshots_failed += other.snapshots_failed;
         self.unsynced_metas += other.unsynced_metas;
+        self.unsynced_snapshots += other.unsynced_snapshots;
         self.unsynced_dirs += other.unsynced_dirs;
         self.evicted += other.evicted;
         self.failed_again += other.failed_again;
@@ -660,18 +664,19 @@ enum Event {
 }
 
 /// What a node has durably written, in real files written and read as the driver does: its log
-/// by [`Log`], its meta by [`MetaFile`], its snapshots by [`turbofan::snapshot`]. Writes
+/// by [`Log`], its meta by [`MetaFile`], its snapshots by [`snapshot`], all by [`Storage`]. Writes
 /// aren't synced (crashes are modelled, not made), and `meta` and `log` are what was written, to
 /// check the files against: a restart must recover exactly that, less a torn tail.
 struct Disk {
-    /// Where the log and meta are.
     dir: tempfile::TempDir,
-    /// The log and meta file, while the node that opened them runs.
-    files: Option<(Log, MetaFile)>,
+    /// What's in `dir`, while the node that opened it runs.
+    files: Option<Storage>,
     segment_bytes: u64,
+    /// The most bytes of a snapshot read at once.
+    chunk: usize,
     meta: Meta,
     /// Where the snapshot files are.
-    snapshots: tempfile::TempDir,
+    snapshots: std::path::PathBuf,
     /// The latest snapshot, as [`snapshot::load`] finds it.
     snapshot: Option<Snapshot>,
     /// The index of a snapshot of its that rotted, while its file is kept: once it's no longer the
@@ -693,6 +698,8 @@ struct Disk {
     unsynced: Vec<DirChange>,
     /// What the disk has of the meta file, as the last save synced, or opening it, left it.
     meta_on_disk: OnDisk,
+    /// A snapshot was renamed into place, and the process killed before it synced that.
+    snapshot_unsynced: bool,
     /// The log's last sync failed: the OS takes the records since [`Disk::synced_end`] for written.
     sync_failed: bool,
     /// The log's records before this index are synced: no power loss may take them.
@@ -700,8 +707,9 @@ struct Disk {
 }
 
 impl Disk {
-    fn new(segment_bytes: u64) -> Self {
-        let (dir, snapshots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    fn new(segment_bytes: u64, chunk: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshots = dir.path().join("snapshots");
         let (meta, snapshot, rotten, rotten_record) = (Meta::default(), None, None, None);
         Self {
             rot_doubt: false,
@@ -709,6 +717,7 @@ impl Disk {
             dir,
             files: None,
             segment_bytes,
+            chunk,
             meta,
             snapshots,
             snapshot,
@@ -718,6 +727,7 @@ impl Disk {
             log: Vec::new(),
             unsynced: Vec::new(),
             meta_on_disk: [0; _],
+            snapshot_unsynced: false,
             sync_failed: false,
             synced_end: 1,
         }
@@ -725,13 +735,9 @@ impl Disk {
 
     /// What [`driver::restore`] wrote in `dir`, as a node's disk: the snapshot, the meta, and no
     /// log yet.
-    fn restored(dir: tempfile::TempDir, segment_bytes: u64) -> Self {
-        let snapshots = tempfile::tempdir().unwrap();
-        for entry in std::fs::read_dir(dir.path().join("snapshots")).unwrap() {
-            let path = entry.unwrap().path();
-            std::fs::rename(&path, snapshots.path().join(path.file_name().unwrap())).unwrap();
-        }
-        let (snapshot, _) = snapshot::load(snapshots.path()).unwrap().expect("restored");
+    fn restored(dir: tempfile::TempDir, segment_bytes: u64, chunk: usize) -> Self {
+        let snapshots = dir.path().join("snapshots");
+        let (snapshot, _) = snapshot::load(&snapshots).unwrap().expect("restored");
         // Synced, by the driver.
         let meta_on_disk = meta_bytes(dir.path());
         let (_, meta) = MetaFile::open_simulated(&dir.path().join("meta"), meta_on_disk).unwrap();
@@ -741,6 +747,7 @@ impl Disk {
             dir,
             files: None,
             segment_bytes,
+            chunk,
             meta,
             snapshots,
             snapshot: Some(snapshot),
@@ -750,31 +757,42 @@ impl Disk {
             log: Vec::new(),
             unsynced: Vec::new(),
             meta_on_disk,
+            snapshot_unsynced: false,
             sync_failed: false,
             synced_end: 1,
         }
     }
 
-    /// Opens the log and meta, as a restarted node does, closing them first if a crash left them
-    /// open. Returns the log's records, and whether it cut away whole records after a rotten one;
-    /// or the error that stops the node: damage.
-    fn open(&mut self, window: usize) -> io::Result<(Entries, bool)> {
+    /// Opens it, as a restarted node does, closing it first if a crash left it open. Returns the
+    /// latest snapshot with its bytes, the log's records, and whether the log cut away whole records
+    /// after a rotten one; or the error that stops the node: damage.
+    #[allow(clippy::type_complexity, reason = "the parts of a node's durable state")]
+    fn open(&mut self, window: usize) -> io::Result<(Option<(Snapshot, impl Read + use<>)>, Entries, bool)> {
         self.close();
-        let (mut entries, mut recovered) = (Entries::default(), Vec::new());
+        let mut recovered = Vec::new();
         let doubted = self.dir.path().join("log/doubt").exists();
         let evicted = self.evicted();
         let last = self.first + self.log.len() as u64 - 1;
-        let unsynced = std::mem::take(&mut self.unsynced);
-        let log = Log::open_simulated(&self.dir.path().join("log"), self.segment_bytes, unsynced, |record| {
-            entries.recover(record, window);
+        let mut simulated = Simulated {
+            segment_bytes: self.segment_bytes,
+            log_changes: std::mem::take(&mut self.unsynced),
+            meta_on_disk: self.meta_on_disk,
+            snapshot_unsynced: self.snapshot_unsynced,
+            chunk_bytes: self.chunk,
+        };
+        let opened = Storage::open_simulated(self.dir.path(), window, &mut simulated, |record| {
             record.encode_into(&mut recovered);
             if record.index == last
                 && let Some((path, bytes)) = &evicted
             {
                 std::fs::write(path, bytes).unwrap();
             }
-        })?;
-        self.sync_failed = false;
+        });
+        let (storage, meta, snapshot, entries) = opened?;
+        assert_eq!(snapshot.as_ref().map(|(s, _)| s), self.snapshot.as_ref(), "the latest snapshot is found");
+        assert!(!simulated.snapshot_unsynced, "a power loss may take the snapshot the node goes on from");
+        (self.snapshot_unsynced, self.sync_failed) = (false, false);
+        let log = &storage.log;
         // The filler ahead of the records, which a crash leaves, isn't damage.
         let damaged = std::mem::take(&mut self.torn) || self.rotten_record.is_some();
         assert!(doubted || damaged || !log.in_doubt(), "a log neither torn nor rotten doubts itself");
@@ -788,6 +806,12 @@ impl Disk {
             self.rot_doubt = true;
         }
         assert!(recovered == self.log.concat(), "the log recovers what was written");
+        let first = self.segments()[0].0;
+        if first != self.first {
+            // It ended before the snapshot, or disagreed with it: it goes on from it.
+            assert_eq!(Some(first), self.snapshot.as_ref().map(|s| s.index + 1), "the log is reset to its snapshot");
+            (self.log, self.first) = (Vec::new(), first);
+        }
         assert_eq!(log.next_index(), self.first + self.log.len() as u64);
         assert!(log.is_synced(), "a power loss may take some of the log the node goes on from");
         let (end, path) = self.end();
@@ -795,29 +819,21 @@ impl Disk {
         let records = self.log[usize::try_from(segment - self.first).unwrap()..].concat();
         assert!(written[..end.min(written.len())] == records, "the log it goes on from is written again");
         self.synced_end = log.next_index();
-        // As the driver does: a log that ends before the snapshot, or disagrees with it, goes on
-        // from it.
-        let mut log = log;
-        let snapshot = self.snapshot.as_ref().map(|s| (s.index, s.term));
-        if log.resume(snapshot, &mut entries)? {
-            (self.log, self.first) = (Vec::new(), snapshot.expect("reset to follow it").0 + 1);
-        }
-        let (meta_file, meta) = MetaFile::open_simulated(&self.dir.path().join("meta"), self.meta_on_disk)?;
         assert_eq!(meta, self.meta, "the meta recovers what was written");
-        self.meta_on_disk = meta_file.on_disk().expect("simulated");
+        self.meta_on_disk = storage.meta.on_disk().expect("simulated");
         assert!(
             self.meta_on_disk == meta_bytes(self.dir.path()),
             "a power loss may take the term and vote the node goes on from"
         );
-        self.files = Some((log, meta_file));
-        Ok((entries, cut))
+        self.files = Some(storage);
+        Ok((snapshot, entries, cut))
     }
 
     /// Closes the log and meta, as the process ends, keeping the changes to the log's directory it
     /// hadn't synced.
     fn close(&mut self) {
-        if let Some((log, _)) = self.files.take() {
-            self.unsynced.extend_from_slice(log.unsynced());
+        if let Some(storage) = self.files.take() {
+            self.unsynced.extend_from_slice(storage.log.unsynced());
         }
     }
 
@@ -840,71 +856,97 @@ impl Disk {
         Some((path, bytes))
     }
 
-    /// As [`Disk::apply`], but of a save of the meta written and not synced: the process was killed
-    /// between, or the sync failed.
+    /// As [`Disk::apply`], but of a save of the meta written and not synced, or a leader's snapshot
+    /// renamed into place and not synced: the process was killed between, or the sync failed.
     fn apply_unsynced(&mut self, op: &Persist) -> io::Result<()> {
+        if let Persist::InstallSnapshot { snapshot, .. } = op {
+            snapshot::install(&self.snapshots, snapshot, false)?;
+            (self.snapshot, self.snapshot_unsynced) = (Some(snapshot.clone()), true);
+            return Ok(());
+        }
         let on_disk = self.meta_on_disk;
         self.apply(op)?;
         self.meta_on_disk = on_disk;
         Ok(())
     }
 
+    /// Carries out one operation of a write that fails or is cut off: a whole one is
+    /// [`Disk::write`]'s.
     fn apply(&mut self, op: &Persist) -> io::Result<()> {
-        let (log, meta_file) = self.files.as_mut().expect("open while its node runs");
+        self.files.as_mut().expect("open while its node runs").apply(op)?;
+        self.applied(op);
+        self.settle();
+        Ok(())
+    }
+
+    /// Writes `batches` as the driver does, and syncs them. What's read back is what was written as
+    /// of its batch, unless it's damaged.
+    #[allow(clippy::type_complexity, reason = "the two kinds of read")]
+    fn write(&mut self, batches: &[Batch]) -> io::Result<(Vec<Vec<u8>>, Vec<(u64, u64, Vec<u8>)>)> {
+        let storage = self.files.as_mut().expect("open while its node runs");
+        let (reads, chunks, captured) = storage.write(batches)?;
+        assert!(captured.is_empty(), "no one captures");
+        assert!(storage.log.is_synced(), "a power loss may take some of a write that's done");
+        let (next_index, mut read) = (storage.log.next_index(), reads.iter());
+        let mut froms = BTreeSet::new();
+        for batch in batches {
+            batch.persist.iter().for_each(|op| self.applied(op));
+            for &from in batch.reads.iter().filter(|&&from| froms.insert(from)) {
+                let records = read.next().expect("each index is read once");
+                let at = usize::try_from(from - self.first).unwrap();
+                let n = codec::records(records).count();
+                assert!(*records == self.log[at..at + n].concat(), "the log reads back what was written");
+            }
+        }
+        assert!(read.next().is_none(), "nothing else is read");
+        self.settle();
+        assert_eq!(next_index, self.first + self.log.len() as u64);
+        self.synced_end = next_index;
+        Ok((reads, chunks))
+    }
+
+    /// `op` is carried out: what should be on disk now, but for the segments compacted
+    /// ([`Disk::settle`]).
+    fn applied(&mut self, op: &Persist) {
         match op {
-            Persist::Meta(meta) => {
-                meta_file.save(*meta)?;
-                self.meta = *meta;
-                self.meta_on_disk = meta_file.on_disk().expect("simulated");
-            }
-            Persist::Append(records) => {
-                log.append(records)?;
-                self.log.extend(codec::records(records).map(|r| r.unwrap()).map(encode));
-            }
-            Persist::Trust => {
-                log.trust()?;
-                self.rot_doubt = false;
-            }
+            Persist::Meta(meta) => self.meta = *meta,
+            Persist::Append(records) => self.log.extend(codec::records(records).map(|r| r.unwrap()).map(encode)),
+            Persist::Trust => self.rot_doubt = false,
             Persist::TruncateFrom(index) => {
-                log.truncate_from(*index)?;
                 self.log.truncate(usize::try_from(index - self.first).unwrap());
                 self.synced_end = self.synced_end.min(*index);
             }
-            Persist::Compact { log: to, snapshot } => {
-                let first = log.compact_to(*to)?;
-                self.compact_to(first);
-                snapshot::remove_older(self.snapshots.path(), *snapshot, 1).unwrap();
-            }
-            Persist::SnapshotChunk { offset, bytes, .. } => {
-                snapshot::write_chunk(self.snapshots.path(), *offset, bytes).unwrap();
-            }
+            Persist::Compact { .. } | Persist::SnapshotChunk { .. } => {}
             Persist::InstallSnapshot { snapshot, replace_log } => {
-                snapshot::install(self.snapshots.path(), snapshot, false)?;
-                snapshot::remove_older(self.snapshots.path(), snapshot.index, 1).unwrap();
                 if *replace_log {
-                    log.reset(snapshot.index + 1)?;
                     self.log.clear();
                     self.first = snapshot.index + 1;
                     self.synced_end = self.first;
-                } else {
-                    let first = log.compact_to(snapshot.index)?;
-                    self.compact_to(first);
                 }
                 self.snapshot = Some(snapshot.clone());
             }
         }
-        // A record compacted or truncated away.
-        self.keep_rot();
+        // A record truncated away.
         let end = self.first + self.log.len() as u64;
         self.rotten_record = self.rotten_record.filter(|r| (self.first..end).contains(r));
-        Ok(())
+    }
+
+    /// After operations: the log starts at its first segment, those before compacted, and what
+    /// rotted in them is gone.
+    fn settle(&mut self) {
+        self.meta_on_disk = self.files.as_ref().expect("open").meta.on_disk().expect("simulated");
+        let first = self.segments()[0].0;
+        self.log.drain(..usize::try_from(first - self.first).unwrap());
+        self.first = first;
+        self.rotten_record = self.rotten_record.filter(|&r| r >= first);
+        self.keep_rot();
     }
 
     /// Power lost installing a leader's `snapshot` in place of the log: the snapshot reaches the
     /// disk, and some of the old log's newest segments are gone, perhaps none, perhaps all.
     fn tear_reset(&mut self, snapshot: &Snapshot, rng: &mut Rng) -> io::Result<()> {
-        snapshot::install(self.snapshots.path(), snapshot, false)?;
-        snapshot::remove_older(self.snapshots.path(), snapshot.index, 1).unwrap();
+        snapshot::install(&self.snapshots, snapshot, false)?;
+        snapshot::remove_older(&self.snapshots, snapshot.index, 1).unwrap();
         self.snapshot = Some(snapshot.clone());
         self.lose_power();
         let segments = self.segments();
@@ -924,12 +966,6 @@ impl Disk {
         Ok(())
     }
 
-    /// Whole segments compacted: the log now starts at `first`.
-    fn compact_to(&mut self, first: u64) {
-        self.log.drain(..usize::try_from(first - self.first).unwrap());
-        self.first = first;
-    }
-
     /// Power lost partway through appending `records`: the first `whole` reach the disk, and
     /// some of the next one's bytes after them; or, now and then, the disk keeping later pages
     /// and losing an earlier, the next one's with the rest of it garbage (every byte changed:
@@ -937,7 +973,7 @@ impl Disk {
     /// write's sectors reaches it or doesn't ([`Disk::tear_sectors`]). Returns whether whole records
     /// followed garbage.
     fn tear(&mut self, records: &[Record<'_>], whole: usize, rng: &mut Rng) -> bool {
-        let (log, _) = self.files.as_mut().expect("open while its node runs");
+        let log = &mut self.files.as_mut().expect("open while its node runs").log;
         let bytes: Vec<u8> = records[..whole].iter().copied().flat_map(encode).collect();
         log.append(&bytes).unwrap();
         self.log.extend(records[..whole].iter().copied().map(encode));
@@ -973,7 +1009,7 @@ impl Disk {
     /// after them, over the filler. The log mostly cuts those off, and then a restart mustn't doubt
     /// it; or the disk fails that too, and it may, as for a torn write.
     fn cut_short(&mut self, records: &[Record<'_>], whole: usize, rng: &mut Rng) {
-        let (log, _) = self.files.as_mut().expect("open while its node runs");
+        let log = &mut self.files.as_mut().expect("open while its node runs").log;
         let bytes: Vec<u8> = records[..whole].iter().copied().flat_map(encode).collect();
         log.append(&bytes).unwrap();
         self.log.extend(records[..whole].iter().copied().map(encode));
@@ -1025,14 +1061,6 @@ impl Disk {
     fn end(&self) -> (usize, std::path::PathBuf) {
         let (first, path) = self.segments().pop().unwrap();
         (self.log[usize::try_from(first - self.first).unwrap()..].iter().map(Vec::len).sum(), path)
-    }
-
-    /// Syncs the log, as the driver does after each write.
-    fn sync(&mut self) {
-        if let Some((log, _)) = &mut self.files {
-            log.sync().unwrap();
-            self.synced_end = log.next_index();
-        }
     }
 
     /// The power is lost: the log and meta are closed, keeping the changes to the log's
@@ -1122,17 +1150,6 @@ impl Disk {
         Some(Record::decode(bytes).unwrap().unwrap().0.payload)
     }
 
-    /// Records from `from` on, read back from the log for a follower: what was written, unless
-    /// it's damaged.
-    fn read(&mut self, from: u64) -> io::Result<Vec<u8>> {
-        let (log, _) = self.files.as_mut().expect("open while its node runs");
-        let records = log.read(from, MAX_READ_BYTES)?;
-        let at = usize::try_from(from - self.first).unwrap();
-        let n = codec::records(&records).count();
-        assert!(records == self.log[at..at + n].concat(), "the log reads back what was written");
-        Ok(records)
-    }
-
     /// Whether the entry at `index` is durable here: in the log, or covered by the snapshot.
     fn has(&self, index: u64, payload: &[u8]) -> bool {
         self.snapshot.as_ref().is_some_and(|s| s.index >= index) || self.record(index) == Some(payload)
@@ -1140,19 +1157,19 @@ impl Disk {
 
     /// The bytes of the snapshot of `index`, from its file.
     fn snapshot_bytes(&self, index: u64) -> Vec<u8> {
-        snapshot::read(self.snapshots.path(), index, 0, usize::MAX).unwrap()
+        snapshot::read(&self.snapshots, index, 0, usize::MAX).unwrap()
     }
 
     /// The latest snapshot, and its bytes to restore from.
     fn load_snapshot(&self) -> io::Result<Option<(Snapshot, impl Read + use<>)>> {
-        let loaded = snapshot::load(self.snapshots.path())?;
+        let loaded = snapshot::load(&self.snapshots)?;
         assert_eq!(loaded.as_ref().map(|(s, _)| s), self.snapshot.as_ref(), "the latest snapshot is found");
         Ok(loaded)
     }
 
     /// The file of the snapshot of `index`.
     fn snapshot_path(&self, index: u64) -> std::path::PathBuf {
-        self.snapshots.path().join(format!("{index:020}.snapshot"))
+        self.snapshots.join(format!("{index:020}.snapshot"))
     }
 
     /// Forgets a rotten snapshot once its file is removed.
@@ -1506,7 +1523,7 @@ impl Sim {
             disaster: None,
         };
         for id in members {
-            let mut sim_node = SimNode::new(Disk::new(segment_bytes));
+            let mut sim_node = SimNode::new(Disk::new(segment_bytes, chunk));
             sim_node.offset = sim.wall_error();
             sim_node.drift_ppm = i64::try_from(sim.rng.below(401)).unwrap() - 200;
             sim.nodes.insert(id, sim_node);
@@ -1883,7 +1900,6 @@ impl Sim {
         let sim_node = self.nodes.get_mut(&id).unwrap();
         sim_node.written_at = None;
         let mut batches = std::mem::take(&mut sim_node.writing);
-        let (mut reads, mut chunks) = (Vec::new(), Vec::new());
         for i in 0..batches.len() {
             // Often while a leader's snapshot replaces the log: rare, and where a crash does the
             // most harm.
@@ -1897,35 +1913,33 @@ impl Sim {
             {
                 self.covered.lone_terms_torn += u64::from(elects);
                 // Power lost: what it hadn't written yet, it's writing as it crashes.
-                self.nodes.get_mut(&id).unwrap().writing = batches.split_off(i);
-                self.crash(id, true);
+                let rest = batches.split_off(i);
+                if self.apply(id, &batches) {
+                    self.nodes.get_mut(&id).unwrap().writing = rest;
+                    self.crash(id, true);
+                }
                 return;
             }
             if !batches[i].persist.is_empty() && self.disk_fails(id, 300) {
                 let ops: Vec<Persist> = batches.split_off(i).into_iter().flat_map(|b| b.persist).collect();
-                self.fail_write(id, &ops);
-                return;
-            }
-            for op in &batches[i].persist {
-                let disk = &mut self.nodes.get_mut(&id).unwrap().disk;
-                let first = disk.first;
-                if disk.apply(op).is_err() {
-                    self.break_disk(id);
-                    return;
+                if self.apply(id, &batches) {
+                    self.fail_write(id, &ops);
                 }
-                self.covered.segments_compacted +=
-                    u64::from(disk.first > first && disk.segment_bytes < MAX_SEGMENT_BYTES);
-                self.check_snapshot(id, op);
-            }
-            // A record or snapshot it would send is damaged: it stops rather than send it.
-            let Ok((more, more_chunks)) = self.read(id, &batches[i].reads, &batches[i].snapshot_reads) else {
-                self.break_disk(id);
                 return;
-            };
-            reads.extend(more);
-            chunks.extend(more_chunks);
+            }
         }
-        self.nodes.get_mut(&id).unwrap().disk.sync();
+        let disk = &mut self.nodes.get_mut(&id).unwrap().disk;
+        let first = disk.first;
+        // Damaged, a snapshot to install or a record or snapshot it would send: it stops rather than
+        // go on, or send it.
+        let Ok((reads, chunks)) = disk.write(&batches) else {
+            self.break_disk(id);
+            return;
+        };
+        let compacted = batches.iter().flat_map(|b| &b.persist).any(|op| matches!(op, Persist::Compact { .. }));
+        self.covered.segments_compacted +=
+            u64::from(compacted && disk.first > first && disk.segment_bytes < MAX_SEGMENT_BYTES);
+        batches.iter().flat_map(|b| &b.persist).for_each(|op| self.check_snapshot(id, op));
         self.reads += (reads.len() + chunks.len()) as u64;
         let sim_node = self.nodes.get_mut(&id).unwrap();
         let mut snapshot = None;
@@ -1944,6 +1958,17 @@ impl Sim {
             self.send_peer(id, to, frame);
         }
         self.flush(id);
+    }
+
+    /// Carries out `batches`, before one that fails or is cut off, without syncing the log.
+    /// Returns whether it did: else the disk is damaged, and the node stops.
+    fn apply(&mut self, id: NodeId, batches: &[Batch]) -> bool {
+        let disk = &mut self.nodes.get_mut(&id).unwrap().disk;
+        let whole = batches.iter().flat_map(|b| &b.persist).all(|op| disk.apply(op).is_ok());
+        if !whole {
+            self.break_disk(id);
+        }
+        whole
     }
 
     /// Whether a write of node `id`'s fails: one time in `n`, and then every one for a while, as
@@ -1979,6 +2004,9 @@ impl Sim {
             Some(op @ Persist::Meta(_)) if written => {
                 disk.apply_unsynced(op).unwrap();
                 self.covered.unsynced_metas += 1;
+            }
+            Some(op @ Persist::InstallSnapshot { .. }) if written => {
+                self.covered.unsynced_snapshots += u64::from(disk.apply_unsynced(op).is_ok());
             }
             Some(Persist::Append(records)) if written => {
                 let all: Vec<Record<'_>> = codec::records(records).map(Result::unwrap).collect();
@@ -2030,19 +2058,31 @@ impl Sim {
             return;
         }
         if self.disk_fails(id, 20) {
+            if self.rng.one_in(2) {
+                // Renamed into place, and that not synced.
+                let disk = &mut self.nodes.get_mut(&id).unwrap().disk;
+                let saved = snapshot::save(&disk.snapshots, save.index, save.term, save.members, save.writer, false);
+                let saved = saved.unwrap();
+                if disk.snapshot.as_ref().is_none_or(|s| s.index < saved.index) {
+                    (disk.snapshot, disk.snapshot_unsynced) = (Some(saved), true);
+                    self.covered.unsynced_snapshots += 1;
+                }
+                self.crash(id, false);
+                return;
+            }
             // Cut short, its temporary file left behind: the node stops, as the driver does.
             let writer: SnapshotWriter = Box::new(|out| {
                 out.write_all(b"part")?;
                 Err(io::ErrorKind::StorageFull.into())
             });
-            let path = self.nodes[&id].disk.snapshots.path();
+            let path = &self.nodes[&id].disk.snapshots;
             snapshot::save(path, save.index, save.term, save.members, writer, false).unwrap_err();
             self.covered.snapshots_failed += 1;
             self.crash(id, false);
             return;
         }
         let disk = &self.nodes[&id].disk;
-        let path = disk.snapshots.path();
+        let path = &disk.snapshots;
         let snapshot = snapshot::save(path, save.index, save.term, save.members, save.writer, false).unwrap();
         let bytes = disk.snapshot_bytes(snapshot.index);
         self.check_snapshot_bytes(snapshot.index, &bytes);
@@ -2055,27 +2095,14 @@ impl Sim {
         self.flush(id);
     }
 
-    /// The records and snapshot chunks a node asked to read, from its files.
-    #[allow(clippy::type_complexity, reason = "the two kinds of read")]
-    fn read(
-        &mut self,
-        id: NodeId,
-        reads: &[u64],
-        chunks: &[SnapshotRead],
-    ) -> io::Result<(Vec<Vec<u8>>, Vec<(u64, u64, Vec<u8>)>)> {
-        let disk = &mut self.nodes.get_mut(&id).unwrap().disk;
-        let records = reads.iter().map(|&from| disk.read(from)).collect::<io::Result<_>>()?;
-        let dir = disk.snapshots.path();
-        let chunks = chunks
-            .iter()
-            .map(|&SnapshotRead { index: i, offset: o }| snapshot::read(dir, i, o, self.chunk).map(|b| (i, o, b)));
-        Ok((records, chunks.collect::<io::Result<_>>()?))
-    }
-
     /// Every node's snapshot of an index is the same bytes.
     fn check_snapshot(&mut self, id: NodeId, op: &Persist) {
         let Persist::InstallSnapshot { snapshot, .. } = op else { return };
         self.installs += 1;
+        if !self.nodes[&id].disk.snapshot_path(snapshot.index).exists() {
+            // A later one, in the same write, replaced it.
+            return;
+        }
         let bytes = self.nodes[&id].disk.snapshot_bytes(snapshot.index);
         self.check_snapshot_bytes(snapshot.index, &bytes);
     }
@@ -2847,9 +2874,12 @@ impl Sim {
             let made = usize::try_from(self.rng.below(ops.len() as u64 + 1)).unwrap();
             let disk = &mut self.nodes.get_mut(&id).unwrap().disk;
             for (i, op) in ops[..made].iter().enumerate() {
-                // Killed as it saved its term and vote, it may not have synced them.
-                let killed = i + 1 == made && matches!(op, Persist::Meta(_)) && self.rng.one_in(2);
-                self.covered.unsynced_metas += u64::from(killed);
+                // Killed as it saved its term and vote, or a leader's snapshot, it may not have synced
+                // them.
+                let (meta, installs) = (matches!(op, Persist::Meta(_)), matches!(op, Persist::InstallSnapshot { .. }));
+                let killed = i + 1 == made && (meta || installs) && self.rng.one_in(2);
+                self.covered.unsynced_metas += u64::from(killed && meta);
+                self.covered.unsynced_snapshots += u64::from(killed && installs);
                 // The disk is damaged, and nothing after reaches it: a restart finds that.
                 if if killed { disk.apply_unsynced(op) } else { disk.apply(op) }.is_err() {
                     break;
@@ -2929,7 +2959,7 @@ impl Sim {
             return;
         }
         let sim_node = self.nodes.get_mut(&id).unwrap();
-        sim_node.disk = Disk::new(self.segment_bytes);
+        sim_node.disk = Disk::new(self.segment_bytes, self.chunk);
         (sim_node.broken, sim_node.wiped) = (false, true);
         self.start(id);
     }
@@ -3076,21 +3106,16 @@ impl Sim {
         self.covered.unsynced_dirs += u64::from(!disk.unsynced.is_empty());
         self.covered.evicted += u64::from(disk.evicted().is_some());
         // Its log or snapshot is damaged: it refuses to start.
-        let log = match sim_node.disk.open(self.window) {
-            Ok((log, cut)) => {
+        let (loaded, log) = match sim_node.disk.open(self.window) {
+            Ok((loaded, log, cut)) => {
                 self.covered.rot_cut += u64::from(cut);
-                log
+                (loaded, log)
             }
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 self.break_disk(id);
                 return;
             }
-            Err(e) => panic!("seed {}: node {id} can't open its log: {e}", self.seed),
-        };
-        let sim_node = self.nodes.get_mut(&id).unwrap();
-        let Ok(loaded) = sim_node.disk.load_snapshot() else {
-            self.break_disk(id);
-            return;
+            Err(e) => panic!("seed {}: node {id} can't open its disk: {e}", self.seed),
         };
         let sim_node = self.nodes.get_mut(&id).unwrap();
         let snapshot = loaded.as_ref().map(|(s, _)| s.clone());
@@ -3202,7 +3227,7 @@ impl Sim {
     fn backup(&mut self) {
         let members = self.final_members().expect("settled");
         let id = self.rng.pick(&members);
-        let dir = self.nodes[&id].disk.snapshots.path();
+        let dir = &self.nodes[&id].disk.snapshots;
         let newest = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -3258,7 +3283,7 @@ impl Sim {
             let (index, _) = driver::restore(backup, &config).unwrap();
             self.begin_at(index);
             let sim_node = self.nodes.get_mut(&id).unwrap();
-            sim_node.disk = Disk::restored(restored, self.segment_bytes);
+            sim_node.disk = Disk::restored(restored, self.segment_bytes, self.chunk);
             (sim_node.lost, sim_node.broken, sim_node.wiped, sim_node.upgraded) = (false, false, false, true);
             self.committed.truncate(usize::try_from(index).unwrap());
             self.commit_terms.truncate(usize::try_from(index).unwrap());
