@@ -22,6 +22,9 @@ a patch version (0.1.1) doesn't.
   latest snapshot's name and its log's segments'. Killed between writing one and syncing it, it took
   it for durable from the page cache. Losing power after that, it could forget a vote it had repeated
   and vote for another in the same term, or lose a snapshot its log had been compacted to.
+- A synced log's last segment, 64 MiB at most, is written again as a node starts. After a failed
+  sync, Linux may take records that never reached the disk for written, and report the next sync a
+  success: a node started again could acknowledge them, then lose them with the power.
 - An append that fails partway, on a full disk, say, is cut off the log as the node stops. Left there,
   it could put the log in doubt on the next start, and nodes that filled up together might elect no
   leader.

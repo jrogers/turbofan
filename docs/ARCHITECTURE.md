@@ -179,7 +179,9 @@ Clients are answered at once, not after the batch: they're only told what's comm
 quorum has durable, whatever this node's disk has yet.
 
 A failed write or sync stops the node: its durable state is unknown. Restarted, it recovers from
-what's on disk.
+what's on disk, once it has written again what may be only in the page cache (the vote, and the log's
+last segment) and synced it: after a failed sync, Linux may take what it never wrote for written, and
+a sync alone would then succeed and do nothing.
 
 ## A message's path
 

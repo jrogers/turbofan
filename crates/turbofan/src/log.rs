@@ -229,16 +229,21 @@ impl Log {
                 sync_dir(dir)?;
             }
         }
-        let Walk { next_index, file_len, kept, cut } = walk(dir, &segments, each)?;
+        let Walk { next_index, file_len, kept, tail, cut } = walk(dir, &segments, each)?;
         let damage = cut.filter(|cut| !cut.unfinished);
         let doubt = dir.join(DOUBT).exists() || damage.is_some();
         if let Some(damage) = damage {
             cut_segments(dir, &mut segments, kept, &damage, sync)?;
         }
-        let file = OpenOptions::new().write(true).open(segment_path(dir, segments[kept - 1]))?;
+        let mut file = OpenOptions::new().write(true).open(segment_path(dir, segments[kept - 1]))?;
         // Drops the damage and what follows it, or what a crash left: a write cut off, and filler.
         file.set_len(file_len)?;
         if sync {
+            // Written again, as the same bytes: after a failed sync, the OS may hold records that
+            // never reached the disk for written, so that syncing them again does nothing, and
+            // succeeds. Those checked, not the file's as it reads now, which may be the disk's.
+            // The segments before were synced before this one was begun.
+            file.write_all(&tail)?;
             file.sync_all()?;
             // A node killed before it synced a segment it had begun left its name unsynced.
             sync_dir(dir)?;
@@ -738,19 +743,25 @@ struct Walk {
     file_len: u64,
     /// How many segments are kept.
     kept: usize,
+    /// The records' bytes of the last segment kept.
+    tail: Vec<u8>,
     cut: Option<Cut>,
 }
 
 /// Passes `each` the records in `segments` of `dir`, at least one, up to the first that isn't whole
-/// or a gap. Changes nothing. Only one segment is in memory at a time.
+/// or a gap. Changes nothing. Only one segment is in memory at a time, or two past damage.
 fn walk(dir: &Path, segments: &[u64], mut each: impl FnMut(Record<'_>)) -> io::Result<Walk> {
     let mut bytes = Vec::new();
     let (mut next_index, mut valid, mut last) = (segments[0], 0, None);
+    let found = |next_index, valid, kept, mut tail: Vec<u8>, cut| {
+        tail.truncate(valid);
+        Walk { next_index, file_len: crate::widen(valid), kept, tail, cut }
+    };
     for (i, &first) in segments.iter().enumerate() {
         // A gap: the segment before lost its tail, and this one and the rest go.
         if first != next_index {
-            let cut = describe(dir, segments, i, &mut bytes, valid, last);
-            return Ok(Walk { next_index, file_len: crate::widen(valid), kept: i, cut: Some(cut) });
+            let cut = describe(dir, segments, i, &bytes, valid, last);
+            return Ok(found(next_index, valid, i, bytes, Some(cut)));
         }
         bytes.clear();
         File::open(segment_path(dir, first))?.read_to_end(&mut bytes)?;
@@ -763,33 +774,27 @@ fn walk(dir: &Path, segments: &[u64], mut each: impl FnMut(Record<'_>)) -> io::R
         if !is_filler(valid, &bytes[valid..]) {
             // One closed was synced before the next was made: whatever's wrong with it is damage.
             let unfinished = i + 1 == segments.len() && unfinished(&bytes, valid);
-            let cut = Cut { unfinished, ..describe(dir, segments, i + 1, &mut bytes, valid, last) };
-            return Ok(Walk { next_index, file_len: crate::widen(valid), kept: i + 1, cut: Some(cut) });
+            let cut = Cut { unfinished, ..describe(dir, segments, i + 1, &bytes, valid, last) };
+            return Ok(found(next_index, valid, i + 1, bytes, Some(cut)));
         }
     }
-    Ok(Walk { next_index, file_len: crate::widen(valid), kept: segments.len(), cut: None })
+    Ok(found(next_index, valid, segments.len(), bytes, None))
 }
 
 /// The [`Cut`] that keeps `kept` of `segments`, the last of them, `bytes`, to `valid`, where the
 /// record `last` ends. It only says what's lost, so a later segment that can't be read, on a
 /// failing disk, doesn't stop the node that drops it.
-fn describe(
-    dir: &Path,
-    segments: &[u64],
-    kept: usize,
-    bytes: &mut Vec<u8>,
-    valid: usize,
-    last: Option<(u64, u64)>,
-) -> Cut {
+fn describe(dir: &Path, segments: &[u64], kept: usize, bytes: &[u8], valid: usize, last: Option<(u64, u64)>) -> Cut {
     let segment = segments[kept - 1];
     let mut dropped = crate::widen(bytes.len() - valid);
     let mut whole_to = last_whole(&bytes[valid..], last.map_or(segment, |(index, _)| index + 1));
+    let mut later_bytes = Vec::new();
     for &later in &segments[kept..] {
-        bytes.clear();
+        later_bytes.clear();
         // What was read before an error is looked through all the same.
-        let _ = File::open(segment_path(dir, later)).and_then(|mut file| file.read_to_end(bytes));
-        dropped += crate::widen(bytes.len());
-        whole_to = whole_to.max(last_whole(bytes, later));
+        let _ = File::open(segment_path(dir, later)).and_then(|mut file| file.read_to_end(&mut later_bytes));
+        dropped += crate::widen(later_bytes.len());
+        whole_to = whole_to.max(last_whole(&later_bytes, later));
     }
     let later_segments = segments.len() - kept;
     let offset = crate::widen(valid);
@@ -1547,6 +1552,41 @@ mod tests {
         let long = filler(7, MAX_FILLER_BYTES).iter().chain(filler(7, SECTOR_BYTES)).copied().collect::<Vec<_>>();
         assert!(is_filler(7, &long), "longer than is given at once");
         assert!(!is_filler(8, &long));
+    }
+
+    /// Records a failed sync left in the page cache alone are written again as the log opens. Here
+    /// the OS lets go of them once they're read, and the file reads as the disk has it: without the
+    /// last. What's before the last segment was synced, and is left alone.
+    #[test]
+    fn opening_writes_the_last_segment_it_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = open(dir.path());
+        log.append(&test_records(1, 2)).unwrap();
+        log.roll(3).unwrap();
+        log.append(&test_records(3, 3)).unwrap();
+        log.sync().unwrap();
+        drop(log);
+        let [closed, last] = [1, 3].map(|first| segment_path(dir.path(), first));
+        let whole = fs::read(&last).unwrap();
+        assert_eq!(whole, test_records(3, 3));
+        let long_ago = std::time::SystemTime::UNIX_EPOCH;
+        File::options().write(true).open(&closed).unwrap().set_modified(long_ago).unwrap();
+
+        let mut found = Vec::new();
+        let log = Log::open(dir.path(), Fsync::EachBatch, |r| {
+            found.push(r.index);
+            if r.index == 5 {
+                let mut on_disk = test_records(3, 2);
+                on_disk.extend_from_slice(filler(on_disk.len(), whole.len() - on_disk.len()));
+                fs::write(&last, on_disk).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!((&found[..], log.next_index()), (&[1, 2, 3, 4, 5][..], 6));
+        assert_eq!(fs::read(&last).unwrap(), whole, "written again");
+        assert_eq!(fs::metadata(&closed).unwrap().modified().unwrap(), long_ago, "not written");
+        drop(log);
+        assert_eq!(open(dir.path()).1, [1, 2, 3, 4, 5]);
     }
 
     /// What a write that failed partway left is cut off, with filler after it or none: opened
