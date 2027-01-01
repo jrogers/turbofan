@@ -54,6 +54,8 @@ pub mod codec;
 mod drive_flush;
 #[cfg(not(target_family = "wasm"))]
 pub mod driver;
+#[cfg(not(target_family = "wasm"))]
+mod inspect;
 pub mod metrics;
 #[cfg(not(target_family = "wasm"))]
 mod remote;

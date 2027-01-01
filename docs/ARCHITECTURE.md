@@ -276,7 +276,8 @@ back from disk, or the latest snapshot, in chunks.
 **Doubt.** A torn write over filler is told by the filler still in it: a disk writes a sector whole or
 not at all, so a record with one of filler in it was never whole, nor synced, nor acknowledged, and
 goes with no doubt. That trusts the disk to keep what it said it synced. Otherwise bit rot looks
-like a torn write, so the records dropped from the damage on may have been acknowledged. The node then doubts its log, durably (a `doubt` file), and its votes say so. An
+like a torn write, so the records dropped from the damage on may have been acknowledged. The node then doubts its log, durably (a `doubt` file, which says where the log was cut and how far what was dropped went, for an
+operator, and `inspect`), and its votes say so. An
 election needs one vote more than a majority for each voter in doubt, so those not in doubt are a
 majority, and include one that holds any committed entry, however much the others dropped. That may
 be more votes than there are voters, and then no one is elected until an operator ends a doubt: every

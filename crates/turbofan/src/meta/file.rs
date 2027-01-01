@@ -46,13 +46,17 @@ impl MetaFile {
             // Else a new file's entry may be lost with power, and its synced vote with it.
             crate::log::sync_dir(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
         }
-        let mut slots = [0; 2 * SLOT];
-        let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX).min(slots.len());
-        file.read_exact_at(&mut slots[..len], 0)?;
-        let best =
-            [&slots[..SLOT], &slots[SLOT..]].into_iter().filter_map(parse).max_by_key(|&(generation, _)| generation);
-        let (generation, meta) = best.unwrap_or_default();
+        let (generation, meta) = latest(&file)?.unwrap_or_default();
         Ok((Self { file, generation, sync }, meta))
+    }
+
+    /// The meta the file at `path` holds, if it has one whole, changing nothing.
+    ///
+    /// # Errors
+    ///
+    /// If the file can't be opened or read.
+    pub fn read(path: &Path) -> io::Result<Option<Meta>> {
+        Ok(latest(&File::open(path)?)?.map(|(_, meta)| meta))
     }
 
     /// Makes `meta` durable.
@@ -76,6 +80,14 @@ impl MetaFile {
         self.generation = generation;
         Ok(())
     }
+}
+
+/// The latest save in `file` that's whole, and its generation.
+fn latest(file: &File) -> io::Result<Option<(u64, Meta)>> {
+    let mut slots = [0; 2 * SLOT];
+    let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX).min(slots.len());
+    file.read_exact_at(&mut slots[..len], 0)?;
+    Ok([&slots[..SLOT], &slots[SLOT..]].into_iter().filter_map(parse).max_by_key(|&(generation, _)| generation))
 }
 
 fn parse(slot: &[u8]) -> Option<(u64, Meta)> {

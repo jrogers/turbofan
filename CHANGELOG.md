@@ -4,6 +4,18 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
+## Unreleased
+
+### Added
+
+- `inspect --data <dir>`, on a service's command line: what a stopped node has on disk, changing
+  nothing: its term and vote, snapshot, where its log ends, members, and damage, dropped or still to
+  be. For a cluster that can't elect a leader, which `status` needs; the guide's *No leader, with
+  logs in doubt* says how to choose the node to go on from.
+- The `doubt` file says what was dropped from the log: where it was cut, how much went, and how far the
+  whole entries in it reached. It was empty. Older versions read only whether it's there.
+- `Fault::Doubt`, to `Config::on_fault`, as a node starts with its log in doubt.
+
 ## 0.15.6 (2026-12-31)
 
 ### Changed

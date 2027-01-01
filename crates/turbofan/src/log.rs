@@ -11,7 +11,7 @@
 //! whole ones after it; or, unsynced, a segment's tail lost and the next one kept. Bit rot looks
 //! the same, so what's truncated may have been synced and acknowledged. The log is then [in
 //! doubt](Log::in_doubt), durably, until Raft has caught it up ([`Log::trust`]): a `doubt` file,
-//! written before anything is truncated. However much was dropped, the doubt keeps elections
+//! written before anything is truncated, which says what was ([`Cut`]). However much was dropped, the doubt keeps elections
 //! safe, and the node catches up from the others rather than refusing to start.
 //!
 //! A synced log is written over [`filler`], put ahead of it a stretch at a time: a sync of
@@ -28,6 +28,7 @@
 //! [`Log::read`] reads records back, for a follower that's behind what the node keeps in memory,
 //! and checks them: damage is an error there too, never served.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -44,6 +45,9 @@ pub const MAX_SEGMENT_BYTES: u64 = 64 << 20;
 /// of its own that nothing waits for. Else the OS lets unwritten data pile up, then makes every
 /// write wait while it writes it out: for seconds on a slow disk, on every node that shares it.
 const FLUSH_BEHIND_BYTES: u64 = 4 << 20;
+
+/// The file in the log's directory that's there while the log is in doubt: see [`doubt`].
+const DOUBT: &str = "doubt";
 
 /// What a disk writes whole or not at all, at least: a write cut off leaves each as it was or as
 /// it was to be.
@@ -92,6 +96,43 @@ pub enum DirChange {
     Removed(PathBuf, Vec<u8>),
     /// A file renamed over another, with the bytes of the one it replaced.
     Renamed { from: PathBuf, to: PathBuf, replaced: Vec<u8> },
+}
+
+/// Where a log's records end short of its files' end, and what's past there: what [`Log::open`]
+/// drops. Its `Display` is the line kept in the `doubt` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cut {
+    /// The index and term of the last record kept, if any is.
+    pub kept: Option<(u64, u64)>,
+    /// The segment the records end in, by its first index, and the byte they end at.
+    pub segment: u64,
+    pub offset: u64,
+    /// How many bytes are dropped, the later segments' too, and how many of those there are.
+    pub bytes: u64,
+    pub later_segments: usize,
+    /// The highest index of a whole record among what's dropped, if there's one: this node held
+    /// the log at least that far.
+    pub whole_to: Option<u64>,
+    /// It's a write that power cut off, which was never acknowledged: dropped with no doubt.
+    pub unfinished: bool,
+}
+
+impl fmt::Display for Cut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kept {
+            Some((index, term)) => write!(f, "kept to entry {index} of term {term}")?,
+            None => f.write_str("kept no entries")?,
+        }
+        let Self { segment, offset, bytes, later_segments, .. } = self;
+        write!(f, ", dropped {bytes} bytes from byte {offset} of segment {segment}")?;
+        if *later_segments > 0 {
+            write!(f, " on, {later_segments} later segments among them")?;
+        }
+        match self.whole_to {
+            Some(index) => write!(f, ", with whole entries up to {index}"),
+            None => f.write_str(", with no whole entry"),
+        }
+    }
 }
 
 /// An open log directory, locked against a second process.
@@ -172,7 +213,7 @@ impl Log {
         self.changes.as_deref().unwrap_or_default()
     }
 
-    fn open_with(dir: &Path, segment_bytes: u64, sync: bool, mut each: impl FnMut(Record<'_>)) -> io::Result<Self> {
+    fn open_with(dir: &Path, segment_bytes: u64, sync: bool, each: impl FnMut(Record<'_>)) -> io::Result<Self> {
         if sync {
             create_dir_durably(dir)?
         } else {
@@ -188,32 +229,11 @@ impl Log {
                 sync_dir(dir)?;
             }
         }
-        let mut bytes = Vec::new();
-        let mut next_index = segments[0];
-        let (mut file_len, mut damaged, mut kept) = (0, false, segments.len());
-        for (i, &first) in segments.iter().enumerate() {
-            // A gap: the segment before lost its tail, and this one and the rest go.
-            if first != next_index {
-                (damaged, kept) = (true, i);
-                break;
-            }
-            bytes.clear();
-            File::open(segment_path(dir, first))?.read_to_end(&mut bytes)?;
-            let valid = scan(&bytes, &mut next_index);
-            for record in crate::codec::records(&bytes[..valid]) {
-                each(record.expect("scanned"));
-            }
-            file_len = crate::widen(valid);
-            if !is_filler(valid, &bytes[valid..]) {
-                // One closed was synced before the next was made: whatever's wrong with it is damage.
-                damaged = i + 1 < segments.len() || !unfinished(&bytes, valid);
-                kept = i + 1;
-                break;
-            }
-        }
-        let doubt = dir.join("doubt").exists() || damaged;
-        if damaged {
-            cut_segments(dir, &mut segments, kept, sync)?;
+        let Walk { next_index, file_len, kept, cut } = walk(dir, &segments, each)?;
+        let damage = cut.filter(|cut| !cut.unfinished);
+        let doubt = dir.join(DOUBT).exists() || damage.is_some();
+        if let Some(damage) = damage {
+            cut_segments(dir, &mut segments, kept, &damage, sync)?;
         }
         let file = OpenOptions::new().write(true).open(segment_path(dir, segments[kept - 1]))?;
         // Drops the damage and what follows it, or what a crash left: a write cut off, and filler.
@@ -261,7 +281,7 @@ impl Log {
     pub fn trust(&mut self) -> io::Result<()> {
         if self.doubt {
             self.sync()?;
-            match self.remove(&self.dir.join("doubt")) {
+            match self.remove(&self.dir.join(DOUBT)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}
             }
@@ -282,9 +302,7 @@ impl Log {
     ///
     /// If resetting it fails.
     pub fn resume(&mut self, snapshot: Option<(u64, u64)>, entries: &mut Entries) -> io::Result<bool> {
-        let reset = snapshot
-            .filter(|&(index, term)| self.next_index <= index || entries.term_at(index).is_some_and(|t| t != term))
-            .map(|(index, _)| index);
+        let reset = snapshot.filter(|&snapshot| superseded(self.next_index, entries, snapshot)).map(|(index, _)| index);
         if let Some(index) = reset {
             self.reset(index + 1)?;
             *entries = Entries::default();
@@ -640,11 +658,144 @@ impl Drop for Log {
     }
 }
 
-/// Doubts the log in `dir`, durably, then removes its `segments` from the `kept`th on: newest
-/// first, so a crash partway leaves a prefix of the log, which opens the same.
-fn cut_segments(dir: &Path, segments: &mut Vec<u64>, kept: usize, sync: bool) -> io::Result<()> {
-    if !dir.join("doubt").exists() {
-        File::create(dir.join("doubt"))?;
+/// Whether a log that ends before `next_index`, its records `entries`, gives way to the snapshot
+/// `(index, term)`: it ends before the snapshot does, or holds another term at its index.
+pub(crate) fn superseded(next_index: u64, entries: &Entries, (index, term): (u64, u64)) -> bool {
+    next_index <= index || entries.term_at(index).is_some_and(|t| t != term)
+}
+
+/// What the `doubt` file in the log directory `dir` says was dropped, if the log is in doubt: a
+/// [`Cut`] a line, oldest first. Empty if a version up to 0.15.6 wrote it, or an operator did.
+///
+/// # Errors
+///
+/// If it can't be read.
+pub fn doubt(dir: &Path) -> io::Result<Option<String>> {
+    match fs::read(dir.join(DOUBT)) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).trim_end().to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Passes `each` every record [`Log::open`] would keep of the log in `dir`, in order, changing
+/// nothing. Returns the index the next record would have, and what it would drop, if anything.
+///
+/// # Errors
+///
+/// If a node has the directory open, or it can't be read.
+pub fn survey(dir: &Path, each: impl FnMut(Record<'_>)) -> io::Result<(u64, Option<Cut>)> {
+    // Held until it's read. A copy may be without one.
+    let lock = match File::open(dir.join("lock")) {
+        Ok(lock) => Some(lock),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(lock) = &lock {
+        lock.try_lock().map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "log directory is in use"))?;
+    }
+    let segments = list_segments(dir)?;
+    if segments.is_empty() {
+        return Ok((1, None));
+    }
+    let walk = walk(dir, &segments, each)?;
+    Ok((walk.next_index, walk.cut))
+}
+
+/// What [`walk`] found.
+struct Walk {
+    /// The index after the last record's.
+    next_index: u64,
+    /// Where the records end, in the last segment kept.
+    file_len: u64,
+    /// How many segments are kept.
+    kept: usize,
+    cut: Option<Cut>,
+}
+
+/// Passes `each` the records in `segments` of `dir`, at least one, up to the first that isn't whole
+/// or a gap. Changes nothing. Only one segment is in memory at a time.
+fn walk(dir: &Path, segments: &[u64], mut each: impl FnMut(Record<'_>)) -> io::Result<Walk> {
+    let mut bytes = Vec::new();
+    let (mut next_index, mut valid, mut last) = (segments[0], 0, None);
+    for (i, &first) in segments.iter().enumerate() {
+        // A gap: the segment before lost its tail, and this one and the rest go.
+        if first != next_index {
+            let cut = describe(dir, segments, i, &mut bytes, valid, last);
+            return Ok(Walk { next_index, file_len: crate::widen(valid), kept: i, cut: Some(cut) });
+        }
+        bytes.clear();
+        File::open(segment_path(dir, first))?.read_to_end(&mut bytes)?;
+        valid = scan(&bytes, &mut next_index);
+        for record in crate::codec::records(&bytes[..valid]) {
+            let record = record.expect("scanned");
+            last = Some((record.index, record.term));
+            each(record);
+        }
+        if !is_filler(valid, &bytes[valid..]) {
+            // One closed was synced before the next was made: whatever's wrong with it is damage.
+            let unfinished = i + 1 == segments.len() && unfinished(&bytes, valid);
+            let cut = Cut { unfinished, ..describe(dir, segments, i + 1, &mut bytes, valid, last) };
+            return Ok(Walk { next_index, file_len: crate::widen(valid), kept: i + 1, cut: Some(cut) });
+        }
+    }
+    Ok(Walk { next_index, file_len: crate::widen(valid), kept: segments.len(), cut: None })
+}
+
+/// The [`Cut`] that keeps `kept` of `segments`, the last of them, `bytes`, to `valid`, where the
+/// record `last` ends. It only says what's lost, so a later segment that can't be read, on a
+/// failing disk, doesn't stop the node that drops it.
+fn describe(
+    dir: &Path,
+    segments: &[u64],
+    kept: usize,
+    bytes: &mut Vec<u8>,
+    valid: usize,
+    last: Option<(u64, u64)>,
+) -> Cut {
+    let segment = segments[kept - 1];
+    let mut dropped = crate::widen(bytes.len() - valid);
+    let mut whole_to = last_whole(&bytes[valid..], last.map_or(segment, |(index, _)| index + 1));
+    for &later in &segments[kept..] {
+        bytes.clear();
+        // What was read before an error is looked through all the same.
+        let _ = File::open(segment_path(dir, later)).and_then(|mut file| file.read_to_end(bytes));
+        dropped += crate::widen(bytes.len());
+        whole_to = whole_to.max(last_whole(bytes, later));
+    }
+    let later_segments = segments.len() - kept;
+    let offset = crate::widen(valid);
+    Cut { kept: last, segment, offset, bytes: dropped, later_segments, whole_to, unfinished: false }
+}
+
+/// The highest index of a whole record anywhere in `bytes`, whose first would be `first`: after
+/// damage, where the next record starts isn't known, so each byte is tried.
+fn last_whole(bytes: &[u8], first: u64) -> Option<u64> {
+    // No more records fit: an index past that isn't one, and its checksum needn't be summed.
+    let indices = first..=first.saturating_add(crate::widen(bytes.len() / RECORD_HEADER));
+    let (mut at, mut last) = (0, None);
+    while let Some(header) = bytes.get(at..at + RECORD_HEADER) {
+        let index = u64::from_le_bytes(header[RECORD_HEADER - 8..].try_into().expect("eight bytes"));
+        let record = if indices.contains(&index) { Record::decode(&bytes[at..]).ok().flatten() } else { None };
+        if let Some((_, len)) = record {
+            last = last.max(Some(index));
+            at += len;
+        } else {
+            at += 1;
+        }
+    }
+    last
+}
+
+/// Doubts the log in `dir` for `cut`, durably, then removes its `segments` from the `kept`th on:
+/// newest first, so a crash partway leaves a prefix of the log, which opens the same.
+fn cut_segments(dir: &Path, segments: &mut Vec<u64>, kept: usize, cut: &Cut, sync: bool) -> io::Result<()> {
+    // Added to what an earlier cut left, not written over it: opened again after a crash partway,
+    // there's less to drop than there was.
+    let mut doubt = OpenOptions::new().create(true).append(true).open(dir.join(DOUBT))?;
+    writeln!(doubt, "{cut}")?;
+    if sync {
+        doubt.sync_all()?;
     }
     if sync {
         sync_dir(dir)?;
@@ -1027,9 +1178,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut records = test_records(1, 3);
         records[RECORD_HEADER + 2] ^= 1;
+        let len = records.len();
         fs::write(segment_path(dir.path(), 1), records).unwrap();
         let (mut log, found) = open(dir.path());
         assert_eq!((found, log.in_doubt()), (vec![], true));
+        let said = format!("kept no entries, dropped {len} bytes from byte 0 of segment 1, with whole entries up to 3");
+        assert_eq!(doubt(dir.path()).unwrap(), Some(said));
         log.append(&test_records(1, 1)).unwrap();
         drop(log);
         assert_eq!(open(dir.path()).1, [1], "the damage and what followed it gone");
@@ -1092,6 +1246,32 @@ mod tests {
         assert_eq!(log.truncate_from(3).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
+    /// The last whole record is found among many after damage, and not one whose index can't be
+    /// there, as a record in another's payload may have.
+    #[test]
+    fn the_last_whole_record_is_found_past_damage() {
+        for n in 2..60 {
+            let mut records = test_records(7, n);
+            records[RECORD_HEADER] ^= 1;
+            assert_eq!(last_whole(&records, 7), Some(6 + n), "{n} records");
+            assert_eq!(last_whole(&records, 7 + n), None, "{n} records, all before");
+        }
+        assert_eq!(last_whole(&test_records(1_000, 1), 7), None, "too far on");
+    }
+
+    /// Only a file that isn't there is taken for none: one that can't be read is an error.
+    #[test]
+    fn a_doubt_or_lock_that_cant_be_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(doubt(dir.path()).unwrap(), None);
+        assert!(survey(dir.path(), |_| {}).is_ok(), "a copy without its lock");
+        for name in [DOUBT, "lock"] {
+            std::os::unix::fs::symlink(name, dir.path().join(name)).unwrap();
+        }
+        assert!(doubt(dir.path()).is_err());
+        assert!(survey(dir.path(), |_| {}).is_err());
+    }
+
     /// Damage before the last segment, or a gap between segments (unsynced, a segment's tail lost
     /// and the next kept): truncated there, the later segments gone, in doubt.
     #[test]
@@ -1111,8 +1291,25 @@ mod tests {
             fs::write(segment_path(dir.path(), 1), first).unwrap();
             fs::write(segment_path(dir.path(), 3), test_records(3, 1)).unwrap();
             fs::write(segment_path(dir.path(), 4), test_records(4, 1)).unwrap();
+            // Surveyed first: the same, with nothing changed.
+            let mut surveyed = Vec::new();
+            let (next, cut) = survey(dir.path(), |r| surveyed.push(r.index)).unwrap();
+            let cut = cut.unwrap();
+            assert_eq!((surveyed, next, cut.kept), (vec![1], 2, Some((1, 1))));
+            assert_eq!((cut.later_segments, cut.whole_to, cut.unfinished), (2, Some(4), false));
+            let sizes = [1, 3, 4].map(|first| fs::metadata(segment_path(dir.path(), first)).unwrap().len());
+            assert_eq!(cut.bytes, sizes.iter().sum::<u64>() - cut.offset);
+            let said = cut.to_string();
+            assert!(
+                said.ends_with("of segment 1 on, 2 later segments among them, with whole entries up to 4"),
+                "{said}"
+            );
+            assert_eq!(list_segments(dir.path()).unwrap(), [1, 3, 4], "a survey removes nothing");
+            assert_eq!(doubt(dir.path()).unwrap(), None, "nor doubts");
             let (log, found) = open(dir.path());
             assert_eq!((found, log.in_doubt(), log.next_index()), (vec![1], true, 2));
+            assert_eq!(doubt(dir.path()).unwrap(), Some(cut.to_string()));
+            assert_eq!(survey(dir.path(), |_| {}).unwrap_err().kind(), io::ErrorKind::WouldBlock, "in use");
             assert_eq!(list_segments(dir.path()).unwrap(), [1], "the later segments gone");
         }
     }

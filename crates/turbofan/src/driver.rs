@@ -201,6 +201,11 @@ pub enum Fault {
     Peer { addr: String, error: io::Error },
     /// The node's TLS files changed and didn't load: it goes on with those that last did.
     TlsReload { error: io::Error },
+    /// The node started with its log in doubt: damage was dropped from it, on this start or an
+    /// earlier one, which may have held entries it acknowledged. Elections need more votes until
+    /// a leader has caught it up, and may not be won (the guide's *A log in doubt*). `dropped`
+    /// says what was, a line each time.
+    Doubt { dropped: String },
     /// The node began an election, won one, or stood down: each is reported, none alike.
     Election(Election),
 }
@@ -216,6 +221,7 @@ impl Fault {
             Self::Malformed { from } => ("malformed", from.ip().to_string()),
             Self::Peer { addr, .. } => ("peer", addr.clone()),
             Self::TlsReload { .. } => ("tls", String::new()),
+            Self::Doubt { .. } => ("doubt", String::new()),
             // Each of its own term, so none is like another.
             Self::Election(election) => ("election", format!("{election:?}")),
         }
@@ -231,6 +237,8 @@ impl fmt::Display for Fault {
             Self::Malformed { from } => write!(f, "peer listener: {from}: malformed frame"),
             Self::Peer { addr, error } => write!(f, "peer {addr}: {error}"),
             Self::TlsReload { error } => write!(f, "TLS reload: {error}"),
+            Self::Doubt { dropped } if dropped.is_empty() => f.write_str("log in doubt: damage was dropped"),
+            Self::Doubt { dropped } => write!(f, "log in doubt: {}", dropped.replace('\n', "; ")),
             Self::Election(election) => write!(f, "election: {election}"),
         }
     }
@@ -1489,6 +1497,9 @@ fn open_node<S: Service>(config: &Config, service: S) -> io::Result<(Node<S>, St
     let (mut storage, meta, snapshot, log) =
         Storage::open(&config.data_dir, config.log_fsync, config.node.raft.log_window_bytes)?;
     storage.snapshots_kept = config.node.snapshots_kept;
+    if let Some(dropped) = crate::log::doubt(&config.data_dir.join("log"))? {
+        config.on_fault.report(Fault::Doubt { dropped });
+    }
     let mut clock = Clock::new();
     let mut node =
         Node::new(config.node.clone(), service, meta, snapshot.as_ref().map(|s| s.0.clone()), log, clock.now());
@@ -2056,6 +2067,34 @@ mod tests {
         fn restore(&mut self, _: &mut dyn io::Read) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A node that starts in doubt says so, and what it dropped: on the start that drops it, and
+    /// on those after until the doubt ends. One not in doubt says nothing.
+    #[test]
+    fn a_start_in_doubt_is_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = || {
+            let unused = "127.0.0.1:1".parse().unwrap();
+            let node = node::Config::new(NodeId(1), vec![Member::new(NodeId(1), "", "", "")]);
+            let mut config = Config::new(node, 1, dir.path(), Vec::new(), unused, unused);
+            config.on_fault = OnFault::new({
+                let reported = reported.clone();
+                move |fault| reported.lock().unwrap().push(fault.to_string())
+            });
+            drop(open_node(&config, Nothing).unwrap());
+            std::mem::take(&mut *reported.lock().unwrap())
+        };
+        assert!(start().is_empty());
+        std::fs::write(dir.path().join("log/00000000000000000001.log"), [0; 40]).unwrap();
+        let fault = "log in doubt: kept no entries, dropped 40 bytes from byte 0 of segment 1, with no whole entry";
+        assert_eq!(start(), [fault]);
+        assert_eq!(start(), [fault]);
+        std::fs::write(dir.path().join("log/doubt"), "").unwrap();
+        assert_eq!(start(), ["log in doubt: damage was dropped"]);
+        std::fs::remove_file(dir.path().join("log/doubt")).unwrap();
+        assert!(start().is_empty());
     }
 
     /// The core of node 1 of three, its files in `dir`, dialling no one, and its queue.

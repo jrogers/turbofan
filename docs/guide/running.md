@@ -68,7 +68,7 @@ refuses a client, operator or peer of another service, so two clusters can't be 
 |---|---|
 | `log/` | The log, in segment files of up to 64 MiB, named by their first index. |
 | `log/lock` | Held while the node runs: a second process on the same directory is refused. |
-| `log/doubt` | There while the node doubts its log (see [Members][membership]). |
+| `log/doubt` | There while the node doubts its log, saying what was dropped from it (see [Members][membership]). |
 | `meta` | The current term and vote. |
 | `snapshots/` | The latest snapshot, or the latest `node.snapshots_kept`. |
 | `captures/` | What `capture` made, until you delete it (see [Operations][operations]). |

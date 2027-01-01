@@ -68,6 +68,10 @@
 //! delete it there. `replay --capture <dir> [--to <n>]` replays one into this binary's service,
 //! printing every effect it makes, a line each: run it with two versions and diff them.
 //!
+//! `inspect --data <dir>` says what a stopped node has on disk, changing nothing: its term and
+//! vote, its snapshot, where its log ends, and any damage, dropped or still to be. For a cluster
+//! without a leader, which has no `status` to give: see the guide's Members.
+//!
 //! The log is synced to disk once a batch, before it's acknowledged. `serve --no-fsync` doesn't:
 //! the other nodes' copies are then the redundancy, and a crashed process loses nothing, but a
 //! majority of the voters losing power together may lose committed entries: see the guide's
@@ -147,6 +151,7 @@ const USAGE: &str = "usage:
   promote --admin <learner's admin addr>
   activate --admin <addr> [--protocol <n>] [--service <n>]
   capture --admin <addr>: that node's snapshot and log, in a directory of its data directory
+  inspect --data <dir>: what a stopped node has on disk, changing nothing
   replay --capture <dir> [--to <n>]: a capture into this service, printing what it does
 an operator's command, over TLS: [--tls-ca <pem> [--tls-cert <pem> --tls-key <pem>]]";
 
@@ -189,6 +194,10 @@ pub fn run_with<S: Service + 'static>(
         }),
         Some("restore") => restore(&args[1..], service_id),
         Some("replay") => replay(&args[1..], service),
+        Some("inspect") => flag(&args[1..], "--data").and_then(|dir| {
+            print!("{}", crate::inspect::inspect(dir.as_ref()).map_err(|e| format!("inspect: {e}"))?);
+            Ok(())
+        }),
         Some(command) if COMMANDS.contains(&command) => operate(command, &args[1..], service_id),
         _ => Err(USAGE.to_owned()),
     };

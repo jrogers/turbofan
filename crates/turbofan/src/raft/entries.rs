@@ -81,6 +81,12 @@ impl Entries {
         log
     }
 
+    /// The members as of the latest `Members` entry, if it has one.
+    #[must_use]
+    pub fn members(&self) -> Option<&[Member]> {
+        self.configs.last().map(|(_, members)| members.as_slice())
+    }
+
     pub(super) fn last(&self) -> u64 {
         self.blocks.back().map_or(self.window_first, Run::next) - 1
     }

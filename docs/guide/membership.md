@@ -87,7 +87,48 @@ or six, or four of seven, as a power cut may leave them. (Every voter's votes wo
 the nodes dropped may have added a voter, now the only one to hold what was committed since.) And in
 a three-node cluster with one disk dead and another node in doubt, there's no leader, so the dead one
 can't be removed. If you know a node in doubt only lost power, delete its `doubt` file, and restart
-it.
+it. If you don't know, the next section says how to choose.
+
+## No leader, with logs in doubt
+
+With no leader, `status` has no one to answer it: look at each node instead. `turbofan_in_doubt` and
+`turbofan_last_index` say which nodes doubt, and where their logs end now. `turbofan_commit_index`
+doesn't help: a restarted node's is its snapshot's until a leader tells it more. Then:
+
+1. Stop every node, and whatever restarts them, and copy each data directory somewhere safe. A node
+   drops the damage as it starts, so one not yet restarted still has it: copy that one first.
+2. Ask each what it has. `inspect` reads a stopped node's data directory, or a copy of it, and
+   changes nothing:
+
+   ```sh
+   $ my-service inspect --data /var/lib/my-service
+   term 7, voted for node 2
+   snapshot: to entry 1830000 of term 6
+   log: entry 1820001 of term 6 to entry 1830398 of term 7
+   last entry: 1830398 of term 7
+   member 1 voter: 10.0.0.1:7001
+   member 2 voter: 10.0.0.2:7001
+   member 3 voter: 10.0.0.3:7001
+   in doubt: kept to entry 1830398 of term 7, dropped 4210 bytes from byte 918204 of segment 1820001, with whole entries up to 1830412
+   ```
+
+   `in doubt` is what the node dropped, a line each time, and is kept until the doubt ends.
+   `damaged` is what it would drop if started. `whole entries up to` is how far the log went at
+   least: here, 14 entries past what's left.
+3. Compare the `last entry` of each: the higher term is further, and of one term, the higher index.
+   If another node's log reaches as far as every dropped tail did, what was dropped is likely still
+   there. If none does, entries in the tails may have been committed, and be lost. The highest
+   `turbofan_commit_index` any node reported before the failure is a floor: a cluster that goes on
+   from a log that ends before it has lost committed entries for certain.
+4. Delete `log/doubt` on one node, of those in doubt the one whose log is furthest, then start them
+   all. If they still elect no leader, stop them and do the same for the next furthest. One at a time,
+   because each doubt left still guards against electing a node that lacks what was committed.
+   A node whose log is `damaged` but not yet in doubt has no such file until it has started once.
+5. Once there's a leader, the others catch up from it and their doubts end by themselves. Replace any
+   node whose disk you don't trust.
+
+Deleting `doubt` overrides what keeps committed entries safe: nothing tells a client that one it was
+answered for is gone. If too little is left, [restore a backup][operations], or promote a standby.
 
 ## A standby that takes over
 

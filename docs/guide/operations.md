@@ -18,7 +18,8 @@ member 4 learner: matched 1790002, 40410 behind
 ```
 
 It's the cluster as its leader knows it: the end of the leader's log, its commit index, the versions
-active (see [Upgrades][upgrades]), and how far each member has the log. Use it to tell that a node has caught up before relying on it: after
+active (see [Upgrades][upgrades]), and how far each member has the log. Without a leader there's no
+answer: `inspect --data <dir>` says what a stopped node has on its disk (see [Members][membership]). Use it to tell that a node has caught up before relying on it: after
 a restart, before restarting the next, before making a learner a voter.
 
 ## Snapshots
@@ -185,7 +186,7 @@ leader's for the latencies.
 A node carries on through what goes wrong on the network, and says nothing of it. Those an
 operator may need to fix, it hands to `Config::on_fault` (in `run_with`'s `configure`, for a
 binary built on `run`): a listener that can't accept (out of file descriptors, say), TLS files
-that don't load, a peer it can't dial, and a connection to its peer listener refused (the wrong
+that don't load, a log in doubt as the node starts (see [Members][membership]), a peer it can't dial, and a connection to its peer listener refused (the wrong
 token, another cluster, a certificate that doesn't name its node), failing its handshake, or
 sending something malformed: a misconfigured node, or one of a version this one can't read. And
 the elections it takes part in: it stands, having heard nothing from its leader (or been handed
