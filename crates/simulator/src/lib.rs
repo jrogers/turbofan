@@ -80,3 +80,33 @@ pub extern "C" fn failure_len() -> usize {
 fn with_sim<T>(f: impl FnOnce(&mut Sim) -> T) -> T {
     SIM.with_borrow_mut(|sim| f(sim.as_mut().expect("the page starts a run first")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the page reads, at the address and of the length it's given, is the state, and why a call
+    /// failed.
+    #[test]
+    fn the_page_reads_the_state_and_a_failure() {
+        start(1, 3);
+        advance(1_000);
+        let at = state();
+        STATE.with_borrow(|state| {
+            assert!(state.ends_with("]}") && *state == with_sim(|sim| sim.state()));
+            assert_eq!((at, state_len()), (state.as_ptr(), state.len()));
+        });
+        assert_eq!(failure_len(), 0);
+
+        // Not through `advance`, whose panic aborts: on the page, that is the trap.
+        SIM.with(|sim| sim.replace(None));
+        let failed = std::panic::catch_unwind(|| with_sim(|sim| sim.advance(1)));
+        // The hook `start` set is the process's: the other tests' failures are to be printed.
+        drop(std::panic::take_hook());
+        assert!(failed.is_err());
+        FAILURE.with_borrow(|why| {
+            assert!(why.contains("the page starts a run first"), "{why}");
+            assert_eq!((failure(), failure_len()), (why.as_ptr(), why.len()));
+        });
+    }
+}

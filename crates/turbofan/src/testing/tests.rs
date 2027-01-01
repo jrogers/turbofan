@@ -360,6 +360,7 @@ fn a_nodes_entries_show_which_are_durable() {
     cluster.crash(id);
     assert!(cluster.raft(id).is_none());
     assert_eq!(cluster.entries(id, 100), before);
+    assert_eq!(cluster.entries(id, 2), before[before.len() - 2..]);
 }
 
 /// Messages on their way have their ends and times, and one sent over a cut link is lost.

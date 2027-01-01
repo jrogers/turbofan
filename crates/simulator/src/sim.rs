@@ -319,7 +319,8 @@ impl Sender {
                     assert!(n <= self.sent, "a client is answered what it sent");
                     self.answered = n;
                 }
-                // The cluster was without a leader to hear it for longer than the session timeout.
+                // The cluster didn't hear it for longer than the session timeout. Time without a
+                // leader doesn't count, so an outage alone, however long, doesn't close one.
                 Event::Closed { .. } => *self = Self::new(cluster, self.before + self.answered),
                 other => panic!("a client lost responses the cluster keeps: {other:?}"),
             }

@@ -1,0 +1,7 @@
+# What scripts/mutants.sh leaves alone: the mixing in the random numbers the simulators draw and in
+# the simulator's digest of what it applied. Mixed a little worse they're still random enough, so no
+# test can tell, and each change to them would report as many mutants missed.
+exclude_re = [
+    'replace (\^|>>) with \S+ in (Faults::next|Sim::below)',
+    'replace \^ with \S+ in <impl Service for Tally>::on_message',
+]
