@@ -63,7 +63,7 @@
   .node { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--rule); }
   .node:first-child { padding-top: 0; }
   .node b { font-size: 0.95rem; }
-  .node .what { display: inline-block; color: var(--ink-2); font: 0.8rem var(--mono); font-variant-numeric: tabular-nums; margin-left: 8px; }
+  .node .what { display: block; color: var(--ink-2); font: 0.8rem var(--mono); font-variant-numeric: tabular-nums; }
   .node .buttons { display: flex; gap: 6px; }
   .node button { min-width: 4.9em; padding: 3px 9px; font-size: 0.8rem; }
   .log { grid-column: 1 / -1; display: flex; gap: 2px; height: 16px; }
@@ -290,8 +290,8 @@ const node = (id) => state.nodes[id - 1];
 function tell(before) {
   state.nodes.forEach((n, i) => {
     const was = before.nodes[i];
-    // Each node takes its own, at the same entry: once is enough to say so.
-    if (n.id === state.leader && n.snapshot > was.snapshot) note(`a snapshot up to entry ${n.snapshot}, on each node`);
+    // Each node that's up takes its own, at the same entry: once is enough to say so.
+    if (n.id === state.leader && n.snapshot > was.snapshot) note(`the cluster took a snapshot, up to entry ${n.snapshot}`);
     if (n.role === was.role && n.term === was.term) return;
     if (n.role === "down") note(`node ${n.id} crashed`);
     else if (was.role === "down") note(`node ${n.id} started again, from its disk`);
