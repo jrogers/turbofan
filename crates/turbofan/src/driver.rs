@@ -1680,6 +1680,99 @@ mod tests {
         assert_eq!(storage.log.next_index(), 5);
     }
 
+    /// Records of `term` at `indices`, whose payload is the term.
+    fn records(term: u64, indices: std::ops::RangeInclusive<u64>) -> Vec<u8> {
+        let mut records = Vec::new();
+        for index in indices {
+            crate::codec::Record { term, index, payload: &term.to_le_bytes() }.encode_into(&mut records);
+        }
+        records
+    }
+
+    /// The `(index, term)` of each record in `bytes`.
+    fn terms(bytes: &[u8]) -> Vec<(u64, u64)> {
+        crate::codec::records(bytes).map(|r| r.unwrap()).map(|r| (r.index, r.term)).collect()
+    }
+
+    /// A follower whose log a new leader's replaces from an index on has the leader's records
+    /// there, and its own before: appends gathered from the batches before are written before the
+    /// truncation, those after it after, and a restart finds the same.
+    #[test]
+    fn a_truncation_falls_between_the_appends_around_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut storage, ..) = Storage::open(dir.path(), Fsync::EachBatch, usize::MAX).unwrap();
+        let replaced = batch(vec![Persist::TruncateFrom(3), Persist::Append(records(2, 3..=3))]);
+        storage.write(&[batch(vec![Persist::Append(records(1, 1..=4))]), replaced]).unwrap();
+        let expected = [(1, 1), (2, 1), (3, 2)];
+        assert_eq!(terms(&storage.log.read(1, usize::MAX).unwrap()), expected);
+        drop(storage);
+
+        let (mut storage, ..) = Storage::open(dir.path(), Fsync::EachBatch, usize::MAX).unwrap();
+        assert_eq!(storage.log.next_index(), 4);
+        assert_eq!(terms(&storage.log.read(1, usize::MAX).unwrap()), expected, "after a restart");
+    }
+
+    /// A log in doubt is still in doubt after a restart, until the node says to trust it: then it
+    /// isn't, nor after the next.
+    #[test]
+    fn a_log_trusted_is_not_in_doubt_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Storage::open(dir.path(), Fsync::EachBatch, usize::MAX).unwrap().0;
+        drop(open());
+        std::fs::write(dir.path().join("log/00000000000000000001.log"), [0; 40]).unwrap();
+        assert!(open().log.in_doubt());
+        let mut storage = open();
+        assert!(storage.log.in_doubt(), "still, after a restart");
+        storage.write(&[batch(vec![Persist::Trust])]).unwrap();
+        assert!(!storage.log.in_doubt());
+        drop(storage);
+        assert!(!open().log.in_doubt(), "nor after a restart");
+    }
+
+    /// A leader's snapshot that the log goes on from, agreeing with it, leaves the records after
+    /// it, dropping only the segments it covers and the older snapshot; one that replaces the log
+    /// leaves no records. Either way the snapshot is what a restart loads.
+    #[test]
+    fn a_snapshot_installed_keeps_the_log_after_it_unless_it_replaces_it() {
+        for replace_log in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let snapshots = dir.path().join("snapshots");
+            drop(Storage::open(dir.path(), Fsync::Never, usize::MAX).unwrap());
+            // A segment a record.
+            let mut log = Log::open_simulated(&dir.path().join("log"), 1, |_| {}).unwrap();
+            log.append(&records(1, 1..=5)).unwrap();
+            drop(log);
+            let save = |dir: &Path, index| {
+                let writer: node::SnapshotWriter = Box::new(|out| out.write_all(b"state"));
+                snapshot::save(dir, index, 1, Vec::new(), writer, false).unwrap()
+            };
+            save(&snapshots, 1);
+            let leaders = save(tempfile::tempdir().unwrap().path(), 3);
+
+            let (mut storage, ..) = Storage::open(dir.path(), Fsync::EachBatch, usize::MAX).unwrap();
+            let chunk = |offset, bytes: &[u8]| Persist::SnapshotChunk { index: 3, offset, bytes: bytes.to_vec() };
+            let install = Persist::InstallSnapshot { snapshot: leaders.clone(), replace_log };
+            storage.write(&[batch(vec![chunk(0, b"sta"), chunk(3, b"te")]), batch(vec![install])]).unwrap();
+            let next_index = if replace_log { 4 } else { 6 };
+            // Before a restart too, which resets a log that disagrees with the snapshot.
+            assert_eq!(storage.log.next_index(), next_index);
+            drop(storage);
+
+            let (mut storage, _, loaded, _) = Storage::open(dir.path(), Fsync::EachBatch, usize::MAX).unwrap();
+            let (loaded, mut state) = loaded.expect("installed");
+            assert_eq!(loaded, leaders);
+            assert_eq!(io::read_to_string(&mut state).unwrap(), "state");
+            let segment = |first: u64| dir.path().join(format!("log/{first:020}.log")).exists();
+            assert_eq!([1, 2, 3].map(segment), [false; 3], "covered by the snapshot");
+            assert_eq!(std::fs::read_dir(&snapshots).unwrap().count(), 1, "the older snapshot removed");
+            assert_eq!(storage.log.next_index(), next_index, "after a restart");
+            if !replace_log {
+                assert_eq!(terms(&storage.log.read(4, 0).unwrap()), [(4, 1)]);
+                assert_eq!(terms(&storage.log.read(5, 0).unwrap()), [(5, 1)]);
+            }
+        }
+    }
+
     /// A capture in a batch sees the batch's appends, and starts after the snapshot: here a log
     /// that holds nothing before it.
     #[test]
@@ -2182,6 +2275,62 @@ mod tests {
         config.admin_token = Some(vec![b'a'; MAX_TOKEN_BYTES + 1]);
         let served = tokio::time::timeout(Duration::from_secs(5), serve(config, Nothing)).await;
         assert_eq!(served.expect("returned at once").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// What a node with id 2 and the peer token `right` does with a connection to its peer listener
+    /// that says `first`, then a frame that decodes: the node it takes it as, its frame handed on,
+    /// or why it refuses it, the connection closed.
+    async fn dialled_in(first: Vec<u8>) -> Result<NodeId, &'static str> {
+        let (tls, _reloading) = tls::start(None, OnFault::default()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let refused = Arc::new(Mutex::new(None));
+        let faults = OnFault::new({
+            let refused = refused.clone();
+            move |fault| match fault {
+                Fault::Refused { reason, .. } => *refused.lock().unwrap() = Some(*reason),
+                fault => panic!("{fault}"),
+            }
+        });
+        let hello = Hello { service_id: 7, node_id: Some(NodeId(2)), epoch: Arc::default() };
+        let (inputs, mut received) = mpsc::channel(16);
+        let token = Some(Arc::from(&b"right"[..]));
+        let accepting = tokio::spawn(accept_peers(listener, hello, token, tls, false, inputs, faults));
+
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        // In one write: refused, it may be closed before a second.
+        conn.write_all(&first.repeat(2)).await.unwrap();
+        let outcome = async {
+            tokio::select! {
+                input = received.recv() => match input {
+                    Some(Input::Peer(from, _)) => Ok(from),
+                    _ => panic!("not a peer's input"),
+                },
+                closed = read_frame(&mut conn) => {
+                    assert!(closed.is_err(), "a frame from a node that only reads");
+                    assert!(received.try_recv().is_err(), "refused, but its frame was handed on");
+                    Err(refused.lock().unwrap().take().expect("closed, so refused"))
+                }
+            }
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(5), outcome).await.expect("taken or refused");
+        accepting.abort();
+        outcome
+    }
+
+    /// A peer dialling in is taken only with the nodes' token, whole; and not as a client, nor as
+    /// the node it dials.
+    #[tokio::test]
+    async fn a_peer_dialling_in_without_the_token_is_refused() {
+        let hello = |id| Hello { service_id: 7, node_id: Some(NodeId(id)), epoch: Arc::default() };
+        let peer = |id, token: &[u8]| dialled_in(hello(id).frame(wire::Role::Peer, token));
+        assert_eq!(peer(1, b"right").await, Ok(NodeId(1)));
+        for token in [&b""[..], b"wrong", b"righ", b"right!"] {
+            assert_eq!(peer(1, token).await, Err("wrong peer token"), "{token:?}");
+        }
+        assert_eq!(peer(2, b"right").await, Err("this node's own id"));
+        let client = dialled_in(hello(1).frame(wire::Role::Client, b"right")).await;
+        assert_eq!(client, Err("not a peer's hello for this service"));
     }
 
     /// With `peer_ids`, a peer dialling in is taken only as the node its certificate names: one
