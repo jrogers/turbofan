@@ -46,6 +46,12 @@ before writing code.
 - `scripts/coverage.sh` (cargo-llvm-cov, nightly) reports which lines and branches of the core the
   simulation (`SIM_SEEDS`, 2000 by default) and `cluster.rs` never reach, into `target/coverage`:
   a fault the sim doesn't make, or dead code. Not run in CI.
+- A commit that changes a rule in `raft/` (who may vote, lead, commit, truncate, change members, answer a
+  read or install a snapshot) changes `crates/turbofan/tla/Raft.tla` and the Veil actions it affects
+  (`crates/turbofan/veil`) with it, or says in its message why they already allow it. Then run
+  `scripts/tla.sh` for the spec, and `lake build` in `veil/` for the models. A change to a function
+  `aeneas/` proves (its comment says so): run `crates/turbofan/aeneas/translate.sh`, which fails if a
+  proof breaks, and commit what it writes. CI runs none of these.
 - `scripts/fuzz.sh` fuzzes what the cluster reads from the network and its disk (`crates/turbofan/fuzz`,
   outside the workspace; nightly and cargo-fuzz). `check.sh` only checks it builds.
 - Releasing: both crates share the workspace version. Bump it, unless a breaking change already did (and `cargo update -w` both lock files, the
