@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use turbofan::client::Event;
+use turbofan::client::{Event, Status};
 use turbofan::driver;
 use turbofan::raft::NodeId;
 #[cfg(feature = "tls")]
@@ -114,6 +114,40 @@ async fn a_leader_told_to_stop_hands_over_first() {
     assert_eq!(usize::from(admin(new).status().await.unwrap().leader) - 1, new, "the leader stays");
 }
 
+/// A client's status says when it's lost the cluster, with its events unread, when it has it back,
+/// and that it's gone for good once the session closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clients_status_says_whether_it_is_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::new(dir.path(), |_| None);
+    let mut client =
+        ClusterClient::connect(cluster.client_addrs(), SERVICE_ID, b"ok".to_vec(), Duration::from_millis(500)).unwrap();
+    let mut status = client.status();
+    assert!(!status.borrow().connected, "not yet");
+    for _ in 0..2 {
+        wait_connected(&mut status, true).await;
+        for i in 0..3 {
+            cluster.kill(i).await;
+        }
+        wait_connected(&mut status, false).await;
+        for i in 0..3 {
+            cluster.start(i);
+        }
+    }
+    exchange(&mut cluster, &mut client, 1, 10).await;
+    assert!(status.borrow_and_update().connected);
+    client.close().await;
+    wait_connected(&mut status, false).await;
+    let ended = tokio::time::timeout(Duration::from_secs(10), status.changed()).await.unwrap();
+    assert!(ended.is_err(), "nothing more to come");
+}
+
+async fn wait_connected(status: &mut tokio::sync::watch::Receiver<Status>, connected: bool) {
+    let changed = status.wait_for(|status| status.connected == connected);
+    let changed = tokio::time::timeout(Duration::from_secs(10), changed).await;
+    changed.unwrap_or_else(|_| panic!("connected: {connected}, in time")).expect("the session is open");
+}
+
 /// A client given a source of credentials asks it each time it connects, once a second at most: a
 /// source that hangs, or has none, is asked again, rather than the session given up, and after
 /// every node restarts the session carries on.
@@ -157,6 +191,7 @@ async fn credentials_are_asked_for_at_each_connection() {
         }
     };
     tokio::time::timeout(Duration::from_secs(10), asked_twice).await.expect("asked again, with none to give");
+    assert!(!client.status().borrow().connected, "known while it waits for some");
     source.lock().unwrap().0 = Some(b"ok".to_vec());
     // The same session: a new one's messages would have to start from 1.
     exchange(&mut cluster, &mut client, 11, 20).await;

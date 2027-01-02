@@ -75,6 +75,31 @@ applied.wait_for(|&done| done >= seq).await?;
 # }
 ```
 
+## Whether it's connected
+
+`status()` is a `watch` too, of whether the session is open on a connection to the leader. While it
+isn't, `send` goes on taking messages, up to the limit below, and holds them: they're applied once
+the client is back, which may be later than whoever sent them wants. A gateway watches it to stop
+taking orders, say, or raise an alert:
+
+```rust,no_run
+# use turbofan::ClusterClient;
+# async fn watch(session: &ClusterClient) {
+let mut status = session.status();
+// An error is the session over.
+while status.changed().await.is_ok() {
+    let connected = status.borrow_and_update().connected;
+    println!("{}", if connected { "open for orders" } else { "the cluster can't be reached" });
+}
+# }
+```
+
+A failover shows as a moment disconnected, so wait a little before raising an alert. The watch has
+the latest only: a drop too short to see is still an `Event::Opened` again. And connected isn't
+applied: `applied()` says what the cluster has. A leader that vanishes without closing the
+connection, as on losing power, is noticed once it has left three keepalives unanswered, which the
+keepalive given to `connect` sets.
+
 ## Many at once
 
 A gateway with many to send hands them over together: `send_batch` sends each, in order, and
@@ -253,7 +278,7 @@ another runtime, or one that polls its sockets itself. The caller:
 
 `set_credentials` replaces what the next connection sends. `send`, `applied` and `close` are as on
 `ClusterClient`; `query` returns the query's ID, which
-its `client::Answer` has. The task behind `ClusterClient`, `run`
+its `client::Answer` has; `status` is as it stands now. The task behind `ClusterClient`, `run`
 in `src/remote.rs`, is this loop on tokio, and the place to start.
 
 [membership]: membership.md

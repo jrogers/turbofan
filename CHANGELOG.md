@@ -12,6 +12,8 @@ a patch version (0.1.1) doesn't.
   connects, for those that expire. `connect` sends the same ones at every failover, so once they've
   expired, or been rotated, the next closes the session. For a client doing its own IO,
   `client::Client::set_credentials`; and `testing::Cluster::set_credentials`, to test it.
+- `ClusterClient::status`, a `watch` of whether the session is connected, and `client::Client`'s: a
+  client wasn't told when it lost the cluster, only, by another `Event::Opened`, when it was back.
 
 ## 0.15.9 (2027-01-02)
 

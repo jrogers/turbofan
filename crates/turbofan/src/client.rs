@@ -59,6 +59,21 @@ pub enum Event {
     },
 }
 
+/// How a client stands with the cluster, as far as it knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Status {
+    /// The session is open on a connection to the leader. False before it first opens, from when
+    /// the connection is lost or given up on until the session is open on another, and for good
+    /// once it closes.
+    ///
+    /// It says nothing of a message: one sent while it's true may not be applied yet, and one sent
+    /// while it's false is held, and goes once it's true ([`Client::applied`] says what's applied).
+    /// A leader that vanishes without closing the connection is noticed only once it has left
+    /// three keepalives unanswered.
+    pub connected: bool,
+}
+
 /// Where to reconnect, after a redirect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -572,6 +587,13 @@ impl Client {
         self.applied
     }
 
+    /// Whether the session is open on a connection now: for a gateway to stop taking orders, or
+    /// raise an alert, when it isn't.
+    #[must_use]
+    pub fn status(&self) -> Status {
+        Status { connected: self.open }
+    }
+
     /// Closes the session: now, if it's open on the connection, else once it's open on one.
     pub fn close(&mut self) {
         self.closing = true;
@@ -743,6 +765,40 @@ mod tests {
         client.on_connected(1);
         let reattach = wire::Reattach { session: 9, last_egress_seq: 0, epoch: 0, credentials: b"renewed" };
         assert_eq!(client.take_frames(), [frame(&reattach)]);
+    }
+
+    /// The client is connected only while its session is open on a connection: not once that drops,
+    /// redirects it, goes silent or turns out a stale leader's, nor on the next until the session
+    /// opens there, nor after the session closes.
+    #[test]
+    fn it_is_connected_while_its_session_is_open_on_a_connection() {
+        let opened = |applied_seq| frame(&wire::Opened { session: 9, applied_seq, last_egress_seq: 0, epoch: 1 });
+        let mut client = Client::new(["a", "b"], b"me".to_vec(), Duration::from_secs(1)).unwrap();
+        assert!(!client.status().connected, "not before it connects");
+        let reopen = |client: &mut Client| {
+            client.on_connected(0);
+            assert!(!client.status().connected, "not before the session opens");
+            deliver(client, &opened(1));
+            assert!(client.status().connected);
+        };
+        reopen(&mut client);
+        client.on_disconnected();
+        assert!(!client.status().connected, "dropped");
+        reopen(&mut client);
+        deliver(&mut client, &frame(&wire::Redirect { leader: 0, addr: b"" }));
+        assert!(!client.status().connected, "redirected");
+        reopen(&mut client);
+        for _ in 0..=SILENT_KEEPALIVES {
+            assert!(client.status().connected);
+            client.on_tick(client.next_deadline());
+        }
+        assert!(!client.status().connected, "silent");
+        client.on_connected(0);
+        deliver(&mut client, &opened(0));
+        assert!(!client.status().connected, "a stale leader, without what the client saw applied");
+        reopen(&mut client);
+        deliver(&mut client, &frame(&wire::Closed { session: 9, reason: CloseReason::Service }));
+        assert!(!client.status().connected, "closed");
     }
 
     /// `close` says so to the cluster, once a session is open on the connection.

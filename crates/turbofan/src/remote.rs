@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::client::{Client, ClientConfigError, Event, QueryError, Reconnect, SendError};
+use crate::client::{Client, ClientConfigError, Event, QueryError, Reconnect, SendError, Status};
 use crate::codec;
 use crate::driver::{Hello, MAX_TOKEN_BYTES, read_frame, write_frames};
 use crate::raft::{Member, NodeId};
@@ -77,6 +77,7 @@ pub struct ClusterClient {
     commands: mpsc::Sender<Command>,
     events: mpsc::Receiver<Event>,
     applied: watch::Receiver<u64>,
+    status: watch::Receiver<Status>,
     task: JoinHandle<()>,
 }
 
@@ -174,8 +175,10 @@ impl ClusterClient {
         let (commands, rx) = mpsc::channel(64);
         let (tx, events) = mpsc::channel(MAX_QUEUED_EVENTS);
         let (applied_tx, applied) = watch::channel(0);
-        let task = tokio::spawn(run(client, service_id, tls, rx, tx, applied_tx, supplier));
-        Self { commands, events, applied, task }
+        let (status_tx, status) = watch::channel(client.status());
+        let watched = Watched { applied: applied_tx, status: status_tx };
+        let task = tokio::spawn(run(client, service_id, tls, rx, tx, watched, supplier));
+        Self { commands, events, applied, status, task }
     }
 
     /// Sends `payload`, returning its `client_seq`. It's resent after a failover until the
@@ -232,6 +235,18 @@ impl ClusterClient {
         self.applied.clone()
     }
 
+    /// Whether the session is connected, as [`Client::status`]: watch it to stop taking orders, or
+    /// raise an alert, while the cluster can't be reached. It's kept up to date whether or not
+    /// [`ClusterClient::recv`] is called, so it may be ahead of the events.
+    ///
+    /// It holds the latest only: a connection lost and made again between two looks isn't seen
+    /// here, but is an [`Event::Opened`] again. Once the session closes it's disconnected for good,
+    /// and watching for a change fails, as it does once this is dropped, connected or not.
+    #[must_use]
+    pub fn status(&self) -> watch::Receiver<Status> {
+        self.status.clone()
+    }
+
     /// The next thing the cluster said, or `None` once the session is over.
     pub async fn recv(&mut self) -> Option<Event> {
         self.events.recv().await
@@ -257,13 +272,27 @@ impl Drop for ClusterClient {
     }
 }
 
+/// What a [`ClusterClient`]'s callers watch.
+struct Watched {
+    applied: watch::Sender<u64>,
+    status: watch::Sender<Status>,
+}
+
+impl Watched {
+    /// Tells them where `client` is now, waking them only if it's changed.
+    fn publish(&self, client: &Client) {
+        self.applied.send_if_modified(|seq| std::mem::replace(seq, client.applied()) != client.applied());
+        self.status.send_if_modified(|status| std::mem::replace(status, client.status()) != client.status());
+    }
+}
+
 async fn run(
     mut client: Client,
     service_id: u32,
     tls: Option<ClientTls>,
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
-    applied: watch::Sender<u64>,
+    watched: Watched,
     mut supplier: Option<Supplier>,
 ) {
     let start = Instant::now();
@@ -276,6 +305,8 @@ async fn run(
     // reads on one task isn't left waiting on its own sends.
     let mut waiting: Option<Event> = None;
     loop {
+        // Before what may take long: a connection lost is known at once.
+        watched.publish(&client);
         renew(&mut client, &mut supplier).await;
         let Ok(stream) = handshake(client.target(), &hello, wire::Role::Client, &[], tls.as_ref()).await else {
             client.on_disconnected();
@@ -311,7 +342,7 @@ async fn run(
                     break;
                 }
             }
-            applied.send_if_modified(|seq| std::mem::replace(seq, client.applied()) != client.applied());
+            watched.publish(&client);
             hand_answers(&mut client, &mut queries);
             if !hand_events(&mut client, &events, &mut waiting) {
                 return;
