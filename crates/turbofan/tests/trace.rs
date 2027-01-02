@@ -6,13 +6,13 @@
 //! few dozen entries, which the simulation's are far past. Faults: messages lost, repeated and
 //! reordered; a node cut off, a leader often, and still taking proposals; nodes crashing, and some losing the end of their log and doubting it; leaderships
 //! handed over; and members added, removed and changing role. In half the runs a node keeps no
-//! applied record in memory, and reads back from disk what a follower needs. What a node writes is
-//! durable at once, and there are no snapshots or clients' reads.
+//! applied record in memory, and reads back from disk what a follower needs; in half, a node's
+//! writes take a while, as the driver's do (`pipeline.rs`), and a crash may lose the end of them.
+//! There are no snapshots or clients' reads.
 //!
 //! `TRACE_SEEDS=<n>` runs more seeds, from `TRACE_BASE`, and `TRACE_OUT=<file>` writes them.
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use turbofan::NodeId;
@@ -46,7 +46,8 @@ fn runs_are_recorded() {
     }
     println!("{reached:?}");
     if seeds >= 50 {
-        let Reached { elections, commits, torn, truncated, changes, handovers, terms_taken } = reached;
+        let Reached { elections, commits, torn, truncated, changes, handovers, terms_taken, lost_own, lost_accepts } =
+            reached;
         for (what, n) in [
             ("elections", elections),
             ("commits", commits),
@@ -55,6 +56,8 @@ fn runs_are_recorded() {
             ("changes of members", changes),
             ("handovers", handovers),
             ("terms taken from a pre-vote's refusal", terms_taken),
+            ("leaders' entries lost", lost_own),
+            ("appends partly written", lost_accepts),
         ] {
             assert!(n > 0, "no {what} in {seeds} seeds");
         }
@@ -81,6 +84,8 @@ struct Reached {
     changes: u32,
     handovers: u32,
     terms_taken: u32,
+    lost_own: u32,
+    lost_accepts: u32,
 }
 
 impl Reached {
@@ -92,6 +97,8 @@ impl Reached {
         self.changes += other.changes;
         self.handovers += other.handovers;
         self.terms_taken += other.terms_taken;
+        self.lost_own += other.lost_own;
+        self.lost_accepts += other.lost_accepts;
     }
 }
 
@@ -111,10 +118,45 @@ impl Rng {
 /// A node, and what it has on disk.
 struct Node {
     raft: Raft,
+    /// Its term and vote in memory, and on disk.
+    taken: Meta,
     meta: Meta,
-    /// Its log's records, from index 1, encoded.
-    records: Vec<Vec<u8>>,
+    /// Its log's records, from index 1, encoded, each with its term.
+    records: Vec<(u64, Vec<u8>)>,
     doubt: bool,
+    /// What it's writing, in order: on disk once synced.
+    writes: VecDeque<Write>,
+}
+
+/// What one step of a node has written, and waits for it.
+struct Write {
+    ops: Vec<Op>,
+    end: LogEnd,
+    /// Sent once it's durable.
+    sends: Vec<(NodeId, Frame)>,
+    /// The step, if it's recorded only once it's durable: not a leader's.
+    step: Option<Step>,
+}
+
+impl Write {
+    fn appends(&self) -> bool {
+        self.ops.iter().any(|op| matches!(op, Op::Append(..)))
+    }
+}
+
+/// The least a write is made of: a crash falls between two.
+enum Op {
+    Meta(Meta),
+    TruncateFrom(u64),
+    Append(u64, Vec<u8>),
+    Trust,
+}
+
+/// A step, as it's recorded.
+struct Step {
+    input: Input,
+    sent: Vec<String>,
+    after: String,
 }
 
 struct Message {
@@ -128,6 +170,8 @@ struct Run {
     now: u64,
     /// `Config::log_window_bytes`.
     window: usize,
+    /// Writes take a while.
+    lag: bool,
     nodes: BTreeMap<NodeId, Node>,
     in_flight: Vec<Message>,
     /// A node cut off from the others.
@@ -140,16 +184,29 @@ struct Run {
     steps: Vec<String>,
     /// Each node, as last recorded.
     after: BTreeMap<NodeId, String>,
+    /// The last index of each leader's log, as last recorded.
+    proposed_to: BTreeMap<NodeId, usize>,
     reached: Reached,
 }
 
 /// What a node was given, as `MCTrace.tla`'s `Input` takes it.
 enum Input {
     Message(String),
-    TakeTerm { from: NodeId, term: u64 },
-    Transfer { to: NodeId },
+    TakeTerm {
+        from: NodeId,
+        term: u64,
+    },
+    Transfer {
+        to: NodeId,
+    },
     Crash,
     TornCrash,
+    /// A leader's entries are durable, all but this many.
+    Sync {
+        left: usize,
+    },
+    LoseOwn,
+    LoseAccept(String),
     None,
 }
 
@@ -159,7 +216,7 @@ fn member(id: NodeId, learner: bool) -> Member {
     member
 }
 
-fn start(id: NodeId, meta: Meta, records: &[Vec<u8>], doubt: bool, window: usize, now: u64) -> Raft {
+fn start(id: NodeId, meta: Meta, records: &[(u64, Vec<u8>)], doubt: bool, window: usize, now: u64) -> Raft {
     let mut config = turbofan::NodeConfig::new(id, Vec::new()).raft;
     config.members =
         if id.0 <= INITIAL { (1..=INITIAL).map(|i| member(NodeId(i), false)).collect() } else { Vec::new() };
@@ -167,15 +224,30 @@ fn start(id: NodeId, meta: Meta, records: &[Vec<u8>], doubt: bool, window: usize
     config.heartbeat = Duration::from_millis(50);
     config.seed = u64::from(id.0) ^ now;
     config.log_window_bytes = window;
-    let mut log = Entries::from_records(&records.concat(), window);
+    let mut log = Entries::from_records(&bytes(records), window);
     if doubt {
         log.doubt();
     }
     Raft::new(config, meta, None, log, now)
 }
 
+fn bytes(records: &[(u64, Vec<u8>)]) -> Vec<u8> {
+    records.iter().flat_map(|(_, bytes)| bytes).copied().collect()
+}
+
 fn index(i: usize) -> u64 {
     u64::try_from(i).unwrap()
+}
+
+impl Node {
+    fn apply(&mut self, op: Op) {
+        match op {
+            Op::Meta(meta) => self.meta = meta,
+            Op::TruncateFrom(from) => self.records.truncate(usize::try_from(from).unwrap() - 1),
+            Op::Append(term, record) => self.records.push((term, record)),
+            Op::Trust => self.doubt = false,
+        }
+    }
 }
 
 impl Run {
@@ -183,12 +255,23 @@ impl Run {
         let window = if seed % 2 == 0 { usize::MAX } else { 0 };
         let node = |id| {
             let raft = start(id, Meta::default(), &[], false, window, 0);
-            (id, Node { raft, meta: Meta::default(), records: Vec::new(), doubt: false })
+            (
+                id,
+                Node {
+                    raft,
+                    taken: Meta::default(),
+                    meta: Meta::default(),
+                    records: Vec::new(),
+                    doubt: false,
+                    writes: VecDeque::new(),
+                },
+            )
         };
         Self {
             rng: Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             now: 0,
             window,
+            lag: seed % 4 >= 2,
             nodes: (1..=NODES).map(NodeId).map(node).collect(),
             in_flight: Vec::new(),
             cut: None,
@@ -197,6 +280,7 @@ impl Run {
             committed: BTreeMap::new(),
             steps: Vec::new(),
             after: BTreeMap::new(),
+            proposed_to: BTreeMap::new(),
             reached: Reached::default(),
         }
     }
@@ -204,6 +288,14 @@ impl Run {
     /// One input, to one node.
     fn input(&mut self) {
         self.now += 1_000;
+        for id in (1..=NODES).map(NodeId) {
+            // Many crashes come as a node writes.
+            if !self.nodes[&id].writes.is_empty() && self.rng.below(4) == 0 {
+                // An append written in parts is the rarest, so mostly then.
+                let parts = self.nodes[&id].writes.iter().any(|w| w.step.is_some() && w.ops.len() > 1);
+                if self.rng.below(if parts { 3 } else { 15 }) == 0 { self.crash(id, false) } else { self.sync(id) }
+            }
+        }
         let id = NodeId(u8::try_from(self.rng.below(usize::from(NODES))).unwrap() + 1);
         // Any that thinks it leads, a stale one too.
         let leaders = self.nodes.values().filter(|n| n.raft.role() == Role::Leader).map(|n| n.raft.id());
@@ -265,26 +357,119 @@ impl Run {
         self.step(leader, Input::None);
     }
 
-    /// Restarts `id` from what it has on disk: with `torn`, less the end of its log, which it
-    /// doubts. Not if that would leave an entry committed on no node: no rule could bring it back
-    /// (`Raft.tla`'s `Held`).
+    /// Restarts `id` from what it has on disk: with `torn`, all it wrote, less the end of its log,
+    /// which it doubts, and otherwise as far as its writes had got. Not if tearing would leave an
+    /// entry committed on no node: no rule could bring it back (`Raft.tla`'s `Held`).
     fn crash(&mut self, id: NodeId, torn: bool) {
-        let last = self.nodes[&id].records.len();
-        let keep = if torn && last > 0 { self.rng.below(last) } else { last };
-        let held = self
-            .committed
-            .range(index(keep) + 1..)
-            .all(|(&i, &term)| self.nodes.iter().any(|(&other, n)| other != id && n.raft.term_at(i) == Some(term)));
-        if !held {
+        if !torn {
+            let input = self.lose_writes(id);
+            self.restart(id, input);
             return;
         }
+        while !self.nodes[&id].writes.is_empty() {
+            self.sync(id);
+        }
+        let last = self.nodes[&id].records.len();
+        if last == 0 {
+            return;
+        }
+        let keep = self.rng.below(last);
+        let held = self.committed.range(index(keep) + 1..).all(|(&i, &term)| {
+            let at = usize::try_from(i).unwrap() - 1;
+            self.nodes.iter().any(|(&other, n)| other != id && n.records.get(at).is_some_and(|r| r.0 == term))
+        });
+        if held {
+            let node = self.nodes.get_mut(&id).unwrap();
+            node.records.truncate(keep);
+            node.doubt = true;
+            self.reached.torn += 1;
+            self.restart(id, Input::TornCrash);
+        }
+    }
+
+    fn restart(&mut self, id: NodeId, input: Input) {
         let node = self.nodes.get_mut(&id).unwrap();
-        let torn = keep < last;
-        node.records.truncate(keep);
-        node.doubt |= torn;
+        node.taken = node.meta;
         node.raft = start(id, node.meta, &node.records, node.doubt, self.window, self.now);
-        self.reached.torn += u32::from(torn);
-        self.step(id, if torn { Input::TornCrash } else { Input::Crash });
+        let after = self.after(id);
+        self.record(id, Step { input, sent: Vec::new(), after });
+    }
+
+    /// `id`'s writes stop anywhere, and what waits for them never goes. What's durable of them is
+    /// recorded; returns the crash.
+    fn lose_writes(&mut self, id: NodeId) -> Input {
+        let writes = std::mem::take(&mut self.nodes.get_mut(&id).unwrap().writes);
+        let mut made = self.rng.below(writes.iter().map(|w| w.ops.len()).sum::<usize>() + 1);
+        for write in writes {
+            let (whole, some) = (made >= write.ops.len(), made > 0);
+            let (leads, appended) = (write.step.is_none(), write.appends());
+            let node = self.nodes.get_mut(&id).unwrap();
+            for op in write.ops.into_iter().take(made) {
+                made -= 1;
+                node.apply(op);
+            }
+            match write.step {
+                None if whole && !appended => {}
+                _ if whole && leads => self.synced(id),
+                Some(step) if whole => self.record(id, step),
+                // What follows was behind it: lost, too.
+                None => {
+                    self.reached.lost_own += 1;
+                    return Input::LoseOwn;
+                }
+                Some(Step { input: Input::Message(m), .. }) if some => {
+                    self.reached.lost_accepts += 1;
+                    return Input::LoseAccept(m);
+                }
+                Some(_) => {
+                    assert!(!some, "only an append is more than one write");
+                    return Input::Crash;
+                }
+            }
+        }
+        Input::Crash
+    }
+
+    /// What `id` is writing is durable.
+    fn sync(&mut self, id: NodeId) {
+        if !self.nodes[&id].writes.is_empty() {
+            self.written(id);
+            // What's durable may commit, and have more to send.
+            self.step(id, Input::None);
+        }
+    }
+
+    fn written(&mut self, id: NodeId) {
+        for write in std::mem::take(&mut self.nodes.get_mut(&id).unwrap().writes) {
+            let node = self.nodes.get_mut(&id).unwrap();
+            let appended = write.appends();
+            write.ops.into_iter().for_each(|op| node.apply(op));
+            node.raft.on_persisted(write.end, self.now);
+            match write.step {
+                Some(step) => self.record(id, step),
+                None if appended => self.synced(id),
+                None => {}
+            }
+            self.send(id, write.sends);
+        }
+    }
+
+    /// Records that entries `id` proposed as leader are durable, as far as its log on disk. It's as
+    /// it last was: if it has stopped leading since, that's recorded after.
+    fn synced(&mut self, id: NodeId) {
+        let node = &self.nodes[&id];
+        let left = self.proposed_to[&id] - node.records.len();
+        let after = self.after[&id].clone();
+        self.record(id, Step { input: Input::Sync { left }, sent: Vec::new(), after });
+    }
+
+    fn send(&mut self, from: NodeId, messages: Vec<(NodeId, Frame)>) {
+        for (to, frame) in messages {
+            if self.in_flight.len() == MAX_IN_FLIGHT {
+                self.in_flight.remove(0);
+            }
+            self.in_flight.push(Message { from, to, frame });
+        }
     }
 
     fn deliver(&mut self, from: NodeId, to: NodeId, frame: &[u8]) {
@@ -305,105 +490,138 @@ impl Run {
         self.step(to, input);
     }
 
-    /// Makes what `id` did durable and sends its messages, then records the step.
+    /// Takes what `id` did: its appends go at once, and the rest once it and all before it is
+    /// durable, as in `pipeline.rs`. A leader's step is recorded at once, another's once durable.
     fn step(&mut self, id: NodeId, input: Input) {
-        let mut sent = Vec::new();
-        // A leader elected proposes an entry of its term, as `node/` does, but here not always at
-        // once: until it does, it may hold what a quorum has of earlier terms, and not commit it.
-        // And what's durable may commit, and have more to send.
+        let (mut ops, mut appends, mut sends) = (Vec::new(), Vec::new(), Vec::new());
         loop {
             let node = self.nodes.get_mut(&id).unwrap();
-            let out = node.raft.take_outputs();
-            for op in out.persist {
-                match op {
-                    Persist::Meta(meta) => node.meta = meta,
-                    Persist::Append(bytes) => {
-                        for record in codec::records(&bytes) {
-                            let record = record.unwrap();
-                            let mut encoded = Vec::new();
-                            record.encode_into(&mut encoded);
-                            node.records.push(encoded);
-                            assert_eq!(index(node.records.len()), record.index, "appended in order");
-                            note(&mut self.entries, &record);
-                        }
-                    }
-                    Persist::TruncateFrom(from) => {
-                        node.records.truncate(usize::try_from(from).unwrap() - 1);
-                        self.reached.truncated += 1;
-                    }
-                    Persist::Trust => node.doubt = false,
-                    other => panic!("there are no snapshots: {other:?}"),
-                }
-            }
-            let messages: Vec<_> = out.appends.into_iter().chain(out.sends).collect();
-            let done = messages.is_empty() && !out.became_leader && out.reads.is_empty();
-            sent.extend(messages);
+            let mut out = node.raft.take_outputs();
+            appends.append(&mut out.appends);
+            sends.append(&mut out.sends);
+            ops.extend(self.persist(id, out.persist));
+            let node = self.nodes.get_mut(&id).unwrap();
             self.reached.changes += u32::from(out.change_proposed.is_some());
-            let (end, now): (LogEnd, u64) = (node.raft.log_end(), self.now);
-            node.raft.on_persisted(end, now);
             node.raft.on_applied(node.raft.commit_index());
-            for from in out.reads {
-                node.raft.on_read(&node.records[usize::try_from(from).unwrap() - 1..].concat());
+            for &from in &out.reads {
+                node.raft.on_read(&bytes(&node.records[usize::try_from(from).unwrap() - 1..]));
             }
+            // A leader elected proposes an entry of its term, as `node/` does, but here not always at
+            // once: until it does, it may hold what a quorum has of earlier terms, and not commit it.
             if out.became_leader {
                 self.reached.elections += 1;
                 if self.rng.below(2) == 0 {
                     node.raft.propose(b"n");
                 }
-            }
-            if done {
+            } else if out.reads.is_empty() {
                 break;
             }
         }
-        let commit = self.nodes[&id].raft.commit_index();
-        for i in 1..=commit {
-            let term = self.nodes[&id].raft.term_at(i).expect("what's committed is in the log");
-            self.reached.commits += u32::from(self.committed.insert(i, term).is_none());
+        self.note_commits(id);
+        let raft = &self.nodes[&id].raft;
+        let (leads, end) = (raft.role() == Role::Leader, raft.log_end());
+        let sent = appends.iter().chain(&sends);
+        let sent = sent.filter_map(|(to, f)| self.message(id, *to, &codec::decode_frame(f).unwrap().unwrap().0));
+        let step = Step { input, sent: sent.collect(), after: self.after(id) };
+        // A sole voter leads before its term is durable, or the entry that left it the only one, its
+        // appends waiting for that: here, that's at once.
+        let alone = leads && ops.iter().any(|op| matches!(op, Op::Meta(_)));
+        if alone {
+            self.written(id);
         }
-        self.record(id, &input, &sent);
-        for (to, frame) in sent {
-            if self.in_flight.len() == MAX_IN_FLIGHT {
-                self.in_flight.remove(0);
-            }
-            self.in_flight.push(Message { from: id, to, frame });
+        let writes = &self.nodes[&id].writes;
+        let waits = !ops.is_empty() || !writes.is_empty();
+        let step = if leads || !waits {
+            assert!(writes.iter().all(|w| w.step.is_none()), "elected, all it wrote before is durable");
+            self.proposed_to.insert(id, usize::try_from(end.index).unwrap());
+            self.record(id, step);
+            None
+        } else {
+            Some(step)
+        };
+        self.send(id, appends);
+        if !waits {
+            self.send(id, sends);
+            return;
+        }
+        self.nodes.get_mut(&id).unwrap().writes.push_back(Write { ops, end, sends, step });
+        if !self.lag || alone {
+            self.sync(id);
         }
     }
 
-    fn record(&mut self, id: NodeId, input: &Input, sent: &[(NodeId, Frame)]) {
-        let sent: Vec<String> = sent
-            .iter()
-            .filter_map(|(to, frame)| self.message(id, *to, &codec::decode_frame(frame).unwrap().unwrap().0))
-            .collect();
-        let idle = matches!(input, Input::None) && sent.is_empty();
-        let input = match input {
-            Input::Message(m) => format!("input |-> \"Message\", message |-> {m}"),
-            Input::TakeTerm { from, term } => format!("input |-> \"TakeTerm\", from |-> {from}, term |-> {term}"),
-            Input::Transfer { to } => format!("input |-> \"Transfer\", to |-> {to}"),
-            Input::Crash => "input |-> \"Crash\"".to_owned(),
-            Input::TornCrash => "input |-> \"TornCrash\"".to_owned(),
-            Input::None => "input |-> \"None\"".to_owned(),
-        };
-        let Node { raft, meta, .. } = &self.nodes[&id];
+    /// What `id` has to write, in its least parts.
+    fn persist(&mut self, id: NodeId, persist: Vec<Persist>) -> Vec<Op> {
+        let mut ops = Vec::new();
+        for op in persist {
+            match op {
+                Persist::Meta(meta) => {
+                    self.nodes.get_mut(&id).unwrap().taken = meta;
+                    ops.push(Op::Meta(meta));
+                }
+                Persist::TruncateFrom(from) => {
+                    ops.push(Op::TruncateFrom(from));
+                    self.reached.truncated += 1;
+                }
+                Persist::Append(bytes) => {
+                    for record in codec::records(&bytes) {
+                        let record = record.unwrap();
+                        let mut encoded = Vec::new();
+                        record.encode_into(&mut encoded);
+                        note(&mut self.entries, &record);
+                        ops.push(Op::Append(record.term, encoded));
+                    }
+                }
+                Persist::Trust => ops.push(Op::Trust),
+                other => panic!("there are no snapshots: {other:?}"),
+            }
+        }
+        ops
+    }
+
+    fn note_commits(&mut self, id: NodeId) {
+        let raft = &self.nodes[&id].raft;
+        for i in 1..=raft.commit_index() {
+            let term = raft.term_at(i).expect("what's committed is in the log");
+            self.reached.commits += u32::from(self.committed.insert(i, term).is_none());
+        }
+    }
+
+    /// `id`, as it is in memory.
+    fn after(&self, id: NodeId) -> String {
+        let Node { raft, taken, .. } = &self.nodes[&id];
         let log: Vec<&str> = (1..=raft.last_index()).map(|i| self.entry(i, raft.term_at(i).unwrap())).collect();
         let others = raft.progress().into_iter().filter(|(m, _)| m.id != id);
         let matched: Vec<String> = others.map(|(m, n)| format!("<<{}, {n}>>", m.id)).collect();
-        let mut after = String::new();
-        write!(
-            after,
-            "[term |-> {}, vote |-> {}, role |-> \"{:?}\", \
-             log |-> <<{}>>, commit |-> {}, doubt |-> {}, matched |-> {{{}}}]",
+        format!(
+            "[term |-> {}, vote |-> {}, role |-> \"{:?}\", log |-> <<{}>>, commit |-> {}, doubt |-> {}, matched |-> {{{}}}]",
             raft.term(),
-            meta.vote.map_or(0, |v| v.0),
+            taken.vote.map_or(0, |v| v.0),
             raft.role(),
             log.join(", "),
             raft.commit_index(),
             tla_bool(raft.in_doubt()),
             matched.join(", "),
         )
-        .unwrap();
-        if idle && self.after.get(&id) == Some(&after) {
+    }
+
+    fn record(&mut self, id: NodeId, step: Step) {
+        let Step { input, sent, after } = step;
+        // Nothing came of it.
+        if matches!(input, Input::None) && sent.is_empty() && self.after.get(&id) == Some(&after) {
             return;
         }
+        let input = match input {
+            Input::Message(m) => format!("input |-> \"Message\", message |-> {m}"),
+            Input::TakeTerm { from, term } => format!("input |-> \"TakeTerm\", from |-> {from}, term |-> {term}"),
+            Input::Transfer { to } => format!("input |-> \"Transfer\", to |-> {to}"),
+            Input::Crash => "input |-> \"Crash\"".to_owned(),
+            Input::TornCrash => "input |-> \"TornCrash\"".to_owned(),
+            Input::Sync { left } => format!("input |-> \"Sync\", left |-> {left}"),
+            Input::LoseOwn => "input |-> \"LoseOwn\"".to_owned(),
+            Input::LoseAccept(m) => format!("input |-> \"LoseAccept\", message |-> {m}"),
+            Input::None => "input |-> \"None\"".to_owned(),
+        };
         self.steps.push(format!("[node |-> {id}, {input}, sent |-> {{{}}}, after |-> {after}]", sent.join(", ")));
         self.after.insert(id, after);
     }

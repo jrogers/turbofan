@@ -20,8 +20,12 @@
 (* * a leader may commit less than a quorum holds, as when it forgets what a member removed and   *)
 (*   added again had acked (`Commit`, of any entry of its term a quorum acked).                   *)
 (*                                                                                                *)
-(* Not checked: that a node does what it should, only that it does nothing it shouldn't. Reads,   *)
-(* snapshots, and nodes that crash or go on before what they wrote is durable aren't recorded.    *)
+(* What a node does before it's durable is recorded once it is, when its messages go, and never   *)
+(* if a crash loses it: no one knew of it. But what it does as leader is recorded at once, as its *)
+(* appends go at once, and then its entries' being durable (`Sync`).                              *)
+(*                                                                                                *)
+(* Not checked: that a node does what it should, only that it does nothing it shouldn't. Reads    *)
+(* and snapshots aren't recorded.                                                                 *)
 EXTENDS Raft, TLC, RaftRuns
 
 VARIABLES
@@ -43,7 +47,7 @@ IsPrefix(a, b) == Len(a) <= Len(b) /\ SubSeq(b, 1, Len(a)) = a
 TakeTerm(i, from, term) ==
     /\ term > currentTerm[i] /\ term <= currentTerm[from]
     /\ StepDownTo(i, term)
-    /\ UNCHANGED <<snapVars, log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, msgs, elected,
+    /\ UNCHANGED <<snapVars, writeVars, log, commitIndex, matchIndex, nextIndex, doubt, doubtSince, msgs, elected,
                    committed, truncatedCommitted, crashes, torn, changes, readVars>>
 
 \* `AdvanceCommit`, to `n`: an entry of its term that a quorum holds, if not the last one.
@@ -51,12 +55,12 @@ Commit(i, n) ==
     /\ role[i] = "Leader"
     /\ n > commitIndex[i] /\ n <= Len(log[i]) /\ log[i][n].term = currentTerm[i]
     /\ LET c == Config(i)
-           matched(v) == IF v = i THEN Len(log[i]) ELSE matchIndex[i][v]
+           matched(v) == IF v = i THEN Len(log[i]) - unsynced[i].n ELSE matchIndex[i][v]
        IN Cardinality({v \in c.voters : matched(v) >= n}) >= Quorum(c)
     /\ commitIndex' = [commitIndex EXCEPT ![i] = n]
     /\ committed' = committed \cup
           {[index |-> k, term |-> log[i][k].term, at |-> currentTerm[i]] : k \in 1..n}
-    /\ UNCHANGED <<snapVars, currentTerm, votedFor, role, log, votes, doubted, matchIndex, nextIndex, doubt,
+    /\ UNCHANGED <<snapVars, writeVars, currentTerm, votedFor, role, log, votes, doubted, matchIndex, nextIndex, doubt,
                    doubtSince, msgs, elected, truncatedCommitted, crashes, torn, changes, readVars>>
 
 Handle(i, m) ==
@@ -74,6 +78,9 @@ Input ==
                [] Step.input = "Transfer" -> Transfer(Node, Step.to)
                [] Step.input = "Crash" -> Crash(Node)
                [] Step.input = "TornCrash" -> TornCrash(Node) /\ log'[Node] = After.log
+               [] Step.input = "Sync" -> Sync(Node) /\ unsynced'[Node].n = Step.left
+               [] Step.input = "LoseOwn" -> LoseOwn(Node)
+               [] Step.input = "LoseAccept" -> Step.message \in msgs /\ LoseAccept(Node, Step.message)
                [] Step.input = "None" -> UNCHANGED vars
     /\ UNCHANGED <<run, at>>
 
@@ -116,7 +123,7 @@ Followed ==
     /\ msgs' = msgs \cup Step.sent
     /\ at' = at + 1
     /\ own' = FALSE
-    /\ UNCHANGED <<run, snapVars, currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex,
+    /\ UNCHANGED <<run, snapVars, writeVars, currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex,
                    nextIndex, doubt, doubtSince, elected, committed, truncatedCommitted, crashes, torn,
                    changes, readVars>>
     /\ TLCGet(run) < at + 1 => TLCSet(run, at + 1) /\ PrintT(<<"followed", Runs[run].seed, at + 1, Len(Runs[run].steps)>>)
@@ -134,5 +141,5 @@ TraceSpec == TraceInit /\ [][TraceNext]_<<vars, run, at, own>>
 
 \* `nextIndex` is only where a leader would send from, which `Append_` leaves open.
 View == <<run, at, own, currentTerm, votedFor, role, log, commitIndex, votes, doubted, matchIndex, doubt,
-          doubtSince, msgs, elected, committed, truncatedCommitted, sticky, handovers>>
+          doubtSince, unsynced, msgs, elected, committed, truncatedCommitted, sticky, handovers>>
 =============================================================================
