@@ -765,6 +765,7 @@ mod tests {
         client.on_connected(1);
         let reattach = wire::Reattach { session: 9, last_egress_seq: 0, epoch: 0, credentials: b"renewed" };
         assert_eq!(client.take_frames(), [frame(&reattach)]);
+        assert_eq!(client.set_credentials(vec![0; MAX_PAYLOAD_BYTES]), Ok(()), "as long as they may be");
     }
 
     /// The client is connected only while its session is open on a connection: not once that drops,
