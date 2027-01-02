@@ -443,21 +443,12 @@ fn serve_config(args: &[String], service_id: u32) -> Result<driver::Config, Stri
     };
     let mut node = node::Config::new(id, members);
     node.raft.seed ^= nanos(std::time::UNIX_EPOCH.elapsed().unwrap_or_default());
-    Ok(driver::Config {
-        node,
-        service_id,
-        data_dir: flag(args, "--data")?.into(),
-        log_fsync: driver::Fsync::default(),
-        client_listen: own(&clients)?,
-        admin_listen: own(&admins)?,
-        peer_listen: Some(own(&peers)?),
-        peer_addrs: peers,
-        admin_token: None,
-        peer_token: None,
-        tls: node_tls(args)?,
-        spin: false,
-        on_fault: driver::OnFault::default(),
-    })
+    let data = flag(args, "--data")?;
+    let mut config = driver::Config::new(node, service_id, data, Vec::new(), own(&clients)?, own(&admins)?);
+    config.peer_listen = Some(own(&peers)?);
+    config.peer_addrs = peers;
+    config.tls = node_tls(args)?;
+    Ok(config)
 }
 
 /// `serve`'s TLS: none, or a certificate and key, with an admin CA for operators' certificates and

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use crate::codec::{self, MAGIC, MAX_FRAME_BYTES};
@@ -37,7 +37,7 @@ use crate::meta::MetaFile;
 use crate::metrics;
 use crate::node::{self, ConnId, Node, Service};
 use crate::pipeline::{self, Pipeline};
-use crate::raft::{Election, Frame, Member, NodeId, Persist, Role};
+use crate::raft::{Election, Frame, Member, NodeId, Persist, Raft, Role};
 use crate::storage::{Done, Storage};
 use crate::tls::{self, NodeTls};
 use crate::{snapshot, wire};
@@ -126,6 +126,9 @@ pub struct Config {
     /// Called with each [`Fault`]: a refused or failed connection, a peer it can't reach. By
     /// default, nothing is.
     pub on_fault: OnFault,
+    /// What [`Config::leadership`] watches: a clone's too, so that a node started again from one
+    /// goes on telling those who watched it before.
+    leadership: Arc<watch::Sender<Leadership>>,
 }
 
 impl Config {
@@ -156,7 +159,84 @@ impl Config {
             tls: None,
             spin: false,
             on_fault: OnFault::default(),
+            leadership: Arc::new(watch::Sender::new(Leadership { role: Role::Follower, leader: None, term: 0 })),
         }
+    }
+
+    /// The node's role, its leader and its term, as they change: take it before giving the
+    /// configuration to [`serve`], for a health check, a log line, or work that should run beside
+    /// the leader. Until the node starts, and once it has stopped, it's a follower of nobody.
+    ///
+    /// It's what this node knows, which may be out of date: one cut off from the others says it
+    /// leads until it stands down, an election timeout later, while they may have another leader.
+    /// So it can't be what makes sure that only one node does something: that takes a lease in the
+    /// service's own state, as `examples/lock.rs` grants. Nor is it for the service, whose state
+    /// must be the same on every node.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use turbofan::driver::Config;
+    /// # async fn watch(config: &Config) {
+    /// let mut leadership = config.leadership();
+    /// tokio::spawn(async move {
+    ///     while leadership.changed().await.is_ok() {
+    ///         let now = *leadership.borrow_and_update();
+    ///         eprintln!("term {}: {:?}, led by {:?}", now.term, now.role, now.leader);
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn leadership(&self) -> watch::Receiver<Leadership> {
+        self.leadership.subscribe()
+    }
+}
+
+/// A node's part in its cluster, as it knows it ([`Config::leadership`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Leadership {
+    /// Its role. A learner's is always [`Role::Follower`].
+    pub role: Role,
+    /// The leader of its term, itself if it leads, or `None` if it knows of none.
+    pub leader: Option<NodeId>,
+    /// Its term. A node that lost leadership and won it back leads a later one, though a watch,
+    /// which has the latest only, may not have shown it following in between: whatever lasts as
+    /// long as a node's leadership starts again when this changes.
+    pub term: u64,
+}
+
+/// Tells [`Config::leadership`]'s watchers of the node, and as it's dropped, however it stopped,
+/// that it no longer leads.
+struct Leading {
+    watchers: Arc<watch::Sender<Leadership>>,
+    /// What they were last told.
+    told: Leadership,
+}
+
+impl Leading {
+    fn new(watchers: Arc<watch::Sender<Leadership>>) -> Self {
+        let told = *watchers.borrow();
+        Self { watchers, told }
+    }
+
+    /// Called with each batch: unless it's changed, a comparison.
+    fn tell(&mut self, raft: &Raft) {
+        self.tell_of(Leadership { role: raft.role(), leader: raft.leader(), term: raft.term() });
+    }
+
+    fn tell_of(&mut self, now: Leadership) {
+        if now != self.told {
+            self.told = now;
+            self.watchers.send_replace(now);
+        }
+    }
+}
+
+impl Drop for Leading {
+    fn drop(&mut self) {
+        self.tell_of(Leadership { role: Role::Follower, leader: None, ..self.told });
     }
 }
 
@@ -517,14 +597,6 @@ async fn serve_on<S: Service + 'static>(
     let own = config.peer_listen.or(own).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "no peer address for this node, or a host name and no peer_listen")
     })?;
-    // On the runtime that serves it, whose reactor then watches it: bound here, for an error to
-    // stop this.
-    let listen = |addr, on: &tokio::runtime::Handle| {
-        let listener = std::net::TcpListener::bind(addr)?;
-        listener.set_nonblocking(true)?;
-        let _on = on.enter();
-        TcpListener::from_std(listener)
-    };
     let (peer_listener, client_listener, admin_listener) =
         (listen(own, &peer_io)?, listen(config.client_listen, &client_io)?, listen(config.admin_listen, &client_io)?);
     let (inputs, rx) = mpsc::channel(MAX_QUEUED_INPUTS);
@@ -575,10 +647,20 @@ async fn serve_on<S: Service + 'static>(
         peer_io,
         conns: HashMap::new(),
         faults: config.on_fault.clone(),
+        leading: Leading::new(config.leadership.clone()),
     };
     let peers = core.node.raft().peers();
     core.dial(&peers);
     core.run(rx, client_rx, stop, config.node.raft.election_timeout).await
+}
+
+/// A listener on `addr`, on the runtime that serves it, whose reactor then watches it: bound here,
+/// for an error to stop the node.
+fn listen(addr: SocketAddr, on: &tokio::runtime::Handle) -> io::Result<TcpListener> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    let _on = on.enter();
+    TcpListener::from_std(listener)
 }
 
 /// The node, and everything it sends through.
@@ -622,6 +704,7 @@ struct Core<S> {
     conns: HashMap<ConnId, mpsc::Sender<Vec<u8>>>,
     /// What [`dial_peer`]s report to.
     faults: OnFault,
+    leading: Leading,
 }
 
 impl<S: Service + 'static> Core<S> {
@@ -746,6 +829,7 @@ impl<S: Service + 'static> Core<S> {
     /// them while it does.
     fn flush(&mut self) {
         let taken = self.pipeline.take(&mut self.node);
+        self.leading.tell(self.node.raft());
         self.hello.epoch.store(self.node.epoch(), Ordering::Relaxed);
         metrics::record_latencies(&taken.latencies);
         for &election in &taken.elections {
@@ -1990,6 +2074,7 @@ mod tests {
             peer_io: tokio::runtime::Handle::current(),
             conns: HashMap::new(),
             faults: OnFault::default(),
+            leading: Leading::new(config.leadership.clone()),
         };
         (core, rx)
     }

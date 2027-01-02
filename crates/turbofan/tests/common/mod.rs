@@ -243,6 +243,14 @@ impl Cluster {
     }
 }
 
+pub type Watch = tokio::sync::watch::Receiver<driver::Leadership>;
+
+/// Waits for a node's leadership to be as `wanted`, and returns it.
+pub async fn until(watch: &mut Watch, wanted: impl Fn(&driver::Leadership) -> bool) -> driver::Leadership {
+    let now = tokio::time::timeout(Duration::from_secs(20), watch.wait_for(|l| wanted(l))).await.map(|l| *l.unwrap());
+    now.unwrap_or_else(|_| panic!("in time: {:?}", watch.borrow()))
+}
+
 /// Member `id` of a cluster on `addrs`: peers, then clients, then operators, four of each.
 pub fn member(addrs: &[SocketAddr], id: NodeId) -> raft::Member {
     let addr = |offset: usize| addrs[offset + usize::from(id) - 1].to_string();

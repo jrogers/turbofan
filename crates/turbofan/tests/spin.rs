@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use turbofan::ClusterClient;
+use turbofan::{ClusterClient, Role};
 
 #[allow(dead_code, reason = "the tests share it; this uses only some of it")]
 mod common;
@@ -26,6 +26,9 @@ async fn a_spinning_cluster_answers_and_stops() {
     let mut client =
         ClusterClient::connect(cluster.client_addrs(), SERVICE_ID, b"ok".to_vec(), Duration::from_millis(500)).unwrap();
     exchange(&mut cluster, &mut client, 1, 100).await;
+    let mut watches: Vec<Watch> = cluster.configs[..3].iter().map(turbofan::driver::Config::leadership).collect();
+    let leader = until(&mut watches[0], |l| l.leader.is_some()).await.leader.unwrap();
+    until(&mut watches[usize::from(leader) - 1], |l| l.role == Role::Leader).await;
     let answer = tokio::time::timeout(Duration::from_secs(10), client.query(b"last".to_vec())).await;
     assert_eq!(answer.expect("answered in time"), Ok(b"100".to_vec()));
     for name in ["turbofan-node", "turbofan-peer", "turbofan-client"] {
@@ -40,6 +43,7 @@ async fn a_spinning_cluster_answers_and_stops() {
             std::net::TcpListener::bind(addr).unwrap_or_else(|e| panic!("node {}'s {addr} let go: {e}", i + 1));
         }
         assert_threads("turbofan-peer", 2 - i);
+        assert_eq!(watches[i].borrow().leader, None, "stopped, it follows nobody");
     }
     for name in ["turbofan-node", "turbofan-peer", "turbofan-client"] {
         assert_threads(name, 0);

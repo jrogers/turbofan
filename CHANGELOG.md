@@ -16,6 +16,8 @@ a patch version (0.1.1) doesn't.
   client wasn't told when it lost the cluster, only, by another `Event::Opened`, when it was back.
 - `Ctx::index`, the log index of the entry a service is applying, to match its records to a capture;
   and `Ctx::with_index`, for its tests.
+- `driver::Config::leadership`, a `watch` of the node's role, leader and term, for what runs beside
+  it in its process.
 
 ## 0.15.9 (2027-01-02)
 

@@ -181,6 +181,36 @@ The `turbofan::metrics` module's docs list them all. Worth an alert:
 Every node reports the same applied state, from when it started; scrape them all, and read the
 leader's for the latencies.
 
+## Who leads, in the node's process
+
+A binary that runs more than the node (a health check, an endpoint that says where the leader is)
+can watch the node's role, its leader and its term as they change, without a recorder or a request
+to the cluster. Take the watch from the configuration before the node starts:
+
+```rust
+# use turbofan::driver::Config;
+# async fn start(config: Config) {
+let mut leadership = config.leadership();
+tokio::spawn(async move {
+    while leadership.changed().await.is_ok() {
+        let now = *leadership.borrow_and_update();
+        println!("term {}: {:?}, led by {:?}", now.term, now.role, now.leader);
+    }
+});
+# }
+```
+
+With `run_with`, take it in `configure`, and read it with `borrow` from a thread of your own: the
+node's runtime hasn't started yet. Once the node has stopped, it's a follower with no leader.
+
+- **A new term is a change**, though the same node leads: it lost leadership and won it back, which
+  the watch, having the latest only, may not have shown. Work that lasts as long as a node leads
+  starts again with each term.
+- **It's the node's own view, and may be out of date.** A leader cut off from the others says it
+  leads until it stands down, an election timeout later, when they may have elected another. To make
+  sure only one node does something, have the service grant a lease, as `examples/lock.rs` does.
+- **Keep it out of the service**, whose state must be the same on every node.
+
 ## Faults
 
 A node carries on through what goes wrong on the network, and says nothing of it. Those an

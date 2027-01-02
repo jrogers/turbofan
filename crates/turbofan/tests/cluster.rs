@@ -15,7 +15,7 @@ use turbofan::driver;
 use turbofan::raft::NodeId;
 #[cfg(feature = "tls")]
 use turbofan::tls::{ClientTls, NodeTls};
-use turbofan::{Admin, AdminError, CloseReason, ClusterClient, Effect, capture};
+use turbofan::{Admin, AdminError, CloseReason, ClusterClient, Effect, Role, capture};
 
 #[allow(dead_code, reason = "the tests share it; these use only some of it")]
 mod common;
@@ -112,6 +112,49 @@ async fn a_leader_told_to_stop_hands_over_first() {
     let stopped = tokio::time::timeout(Duration::from_secs(5), cluster.nodes[follower].take().unwrap()).await;
     assert!(stopped.unwrap().unwrap().is_ok());
     assert_eq!(usize::from(admin(new).status().await.unwrap().leader) - 1, new, "the leader stays");
+}
+
+/// Each node's watch says who leads, and its own part: through an election, a handover and back (the
+/// same node leading a later term), a leader cut off standing down, and one stopping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nodes_leadership_is_watched() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::proxied(dir.path(), |_| None);
+    let mut watches: Vec<_> = cluster.configs[..3].iter().map(driver::Config::leadership).collect();
+    let admin = Admin::new(cluster.configs[0].admin_listen.to_string(), SERVICE_ID).with_token(TOKEN);
+    let first = admin.status().await.unwrap().leader;
+    let elected = led_by(&mut watches, first, 0).await;
+
+    let second = if first == NodeId(1) { NodeId(2) } else { NodeId(1) };
+    admin.transfer_leadership(Some(second)).await.unwrap();
+    let handed_over = led_by(&mut watches, second, elected).await;
+    admin.transfer_leadership(Some(first)).await.unwrap();
+    led_by(&mut watches, first, handed_over).await;
+
+    let ids = [NodeId(1), NodeId(2), NodeId(3)];
+    cluster.proxy.as_ref().unwrap().isolate(first, &ids);
+    let cut_off = usize::from(first) - 1;
+    until(&mut watches[cut_off], |l| l.role != Role::Leader && l.leader.is_none()).await;
+    cluster.proxy.as_ref().unwrap().heal();
+    let last = admin.status().await.unwrap().leader;
+    let term = led_by(&mut watches, last, handed_over + 1).await;
+
+    let stopped = usize::from(last) - 1;
+    cluster.kill(stopped).await;
+    let left = *watches[stopped].borrow();
+    assert_eq!((left.role, left.leader, left.term), (Role::Follower, None, term), "stopped, it doesn't lead");
+}
+
+/// Waits for every watch to say `leader` leads, and only its own that it's the leader, all in one
+/// term after `after`, which it returns.
+async fn led_by(watches: &mut [Watch], leader: NodeId, after: u64) -> u64 {
+    let own = usize::from(leader) - 1;
+    let term = until(&mut watches[own], |l| l.role == Role::Leader && l.term > after).await.term;
+    for (i, watch) in watches.iter_mut().enumerate() {
+        let now = until(watch, |l| l.leader == Some(leader) && l.term == term).await;
+        assert_eq!(now.role == Role::Leader, i == own, "node {}: {now:?}", i + 1);
+    }
+    term
 }
 
 /// A client's status says when it's lost the cluster, with its events unread, when it has it back,
