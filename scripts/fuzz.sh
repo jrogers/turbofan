@@ -4,8 +4,8 @@
 #   scripts/fuzz.sh              # every target, a minute each
 #   scripts/fuzz.sh 600 client   # the client target, ten minutes
 # Targets: `decode` (frames and log records from raw bytes), `client` (a lone node fed fuzzed
-# client steps, checking every message applies once and in order) and `disk` (a node started on a
-# damaged data directory). Every target runs even if one
+# client steps, checking every message applies once and in order), `disk` (a node started on a
+# damaged data directory) and `peer` (a node sent messages no working peer would send). Every target runs even if one
 # fails, and the script fails at the end if any did. A crash is saved under
 # crates/turbofan/fuzz/artifacts/<target>/; replay it with
 #   cargo +nightly fuzz run <target> <file>   (from crates/turbofan)

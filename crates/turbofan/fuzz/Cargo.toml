@@ -44,3 +44,10 @@ path = "fuzz_targets/disk.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "peer"
+path = "fuzz_targets/peer.rs"
+test = false
+doc = false
+bench = false

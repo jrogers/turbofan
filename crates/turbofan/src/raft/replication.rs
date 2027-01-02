@@ -53,7 +53,10 @@ impl Raft {
             return;
         }
         // Election safety: one leader a term, so none hears another of its own.
-        debug_assert!(m.term() > self.meta.term || self.role != Role::Leader, "two leaders of term {}", m.term());
+        if m.term() == self.meta.term && self.role == Role::Leader {
+            debug_assert!(cfg!(fuzzing), "two leaders of term {}", m.term());
+            return;
+        }
         if m.term() > self.meta.term || self.role != Role::Follower {
             self.become_follower(m.term(), now);
         }
@@ -73,7 +76,7 @@ impl Raft {
             self.ack(from, false, hint, prev, round);
             return;
         }
-        let Some(matched) = self.accept_records(m) else { return };
+        let Some(matched) = self.accept_records(from, m) else { return };
         // Reaching the leader's `lastIndex` doesn't end a doubt: an append sent before this node
         // restarted, arriving late, says less than this node acknowledged before it did.
         // A reordered, older append can match less than is already known committed.
@@ -83,14 +86,24 @@ impl Raft {
 
     /// Appends `m`'s records where they're new, truncating a conflicting suffix first. Returns
     /// the index up to which this log now matches the leader's, or `None` if the records are
-    /// malformed (and so ignored).
-    pub(super) fn accept_records(&mut self, m: &wire::AppendEntriesRef<'_>) -> Option<u64> {
+    /// malformed, or contradict what's committed (and so ignored).
+    pub(super) fn accept_records(&mut self, from: NodeId, m: &wire::AppendEntriesRef<'_>) -> Option<u64> {
         let prev = m.prev_index();
         let (mut expected, mut term) = (prev + 1, m.prev_term());
         for record in codec::records(m.entries()) {
             let Ok(record) = record else { return None };
             // Indices in order, and terms that never fall nor pass the leader's.
             if record.index != expected || record.term < term || record.term > m.term() {
+                return None;
+            }
+            // Nor do they fall from the snapshot's, where they follow on from it.
+            if record.index == self.log.first && record.term < self.base_term {
+                return None;
+            }
+            let committed = (self.log.first..=self.commit).contains(&record.index);
+            if committed && self.term_at(record.index) != Some(record.term) {
+                let (term, index) = (m.term(), record.index);
+                self.out.elections.push(Election::Contradicted { term, leader: from, index });
                 return None;
             }
             (expected, term) = (expected + 1, record.term);
@@ -145,7 +158,7 @@ impl Raft {
             p.sending = None;
             (p.probe, p.probe_read) = (None, false);
             p.chunk_wanted = false;
-            debug_assert!(m.index() <= last, "a follower can't have more than this leader sent");
+            debug_assert!(cfg!(fuzzing) || m.index() <= last, "a follower can't have more than this leader sent");
             p.matched = p.matched.max(m.index().min(last));
             p.next = p.next.max(p.matched + 1);
             let (id, matched) = (p.id, p.matched);

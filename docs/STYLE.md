@@ -66,7 +66,8 @@ it eventually causes a visible failure.
 - **Control plane and data plane.** Use `assert!` on the control plane (elections, membership,
   snapshots, recovery from disk), where one check costs nothing measurable. Use `debug_assert!` on
   the per-entry path. Debug assertions run in every test and in the simulator (the test profile
-  is optimised but keeps them), and in the fuzz targets.
+  is optimised but keeps them), and in the fuzz targets, but for those a peer with a bug can fail
+  (`cfg!(fuzzing) || ..`): in production that's refused, and the fuzzer checks it is.
 
 Assertions don't replace understanding the code. They check that the reader's model of it
 matches what actually happens.

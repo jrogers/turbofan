@@ -353,7 +353,7 @@ or snapshot of a later term.
 | Soak | `tests/soak.rs` | Messages lost, repeated or left unanswered by the driver, the client or TLS, with busy clients through failovers, partitions, paused leaders and faulted client links; ten minutes each night. |
 | Jepsen | `jepsen/` (`scripts/aws-jepsen.sh`, `jepsen/docker.sh`), `examples/list_append.rs` | Histories that aren't strictly serializable, under partitions, packet faults, kills, pauses, clock faults, changes of members and writes lost unsynced. Run by hand. |
 | Old versions | `tests/golden.rs` | A snapshot, data directory or frame a released version wrote that this one can't read. |
-| Fuzzing | `fuzz/` (`scripts/fuzz.sh`) | Panics on what the network sends: frames and records (`decode`), and any sequence of client and admin steps against a node (`client`). And on a damaged data directory (`disk`): a node refuses it, or goes on only from what it had written. |
+| Fuzzing | `fuzz/` (`scripts/fuzz.sh`) | Panics on what the network sends: frames and records (`decode`), and any sequence of client and admin steps against a node (`client`). And on a damaged data directory (`disk`): a node refuses it, or goes on only from what it had written. And on whole messages that say anything, from a peer with a bug (`peer`): a node keeps its term, its vote and what it knows committed. |
 | Codecs | `turbofan-sbe/tests/sbe.rs` | Generated code that differs from what's checked in, or from real-logic's SBE codecs' bytes. |
 | Benchmark | `benches/cluster.rs` | Throughput, and latency to p99.9, of three nodes over TCP and synced files, and of the core alone in memory; CI puts each run's in its summary. |
 

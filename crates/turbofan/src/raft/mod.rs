@@ -163,6 +163,11 @@ const _: () = assert!(MAX_IN_FLIGHT >= crate::widen(MAX_ENTRIES_PER_APPEND));
 /// under `u64::MAX` nanoseconds that the cluster's clock plus one can't overflow.
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
+/// The highest term, index or offset taken from a peer: far beyond any that's real, and far enough
+/// under `u64::MAX` that counting on from it can't overflow. A term that wrapped to 0 would have
+/// this node vote again in terms it has voted in.
+const MAX_NUMBER: u64 = u64::MAX / 2;
+
 /// `duration` in nanoseconds, as the core keeps time.
 ///
 /// # Panics
@@ -258,6 +263,9 @@ pub enum Election {
     /// As leader of `term`, it didn't hear from a majority of the voters for an election timeout,
     /// and stood down.
     QuorumLost { term: u64 },
+    /// Leader `leader` of `term` sent another entry at `index` than the one this node knows is
+    /// committed, and was refused: one of the two has lost or damaged what it had, or has a bug.
+    Contradicted { term: u64, leader: NodeId, index: u64 },
 }
 
 impl fmt::Display for Election {
@@ -270,6 +278,9 @@ impl fmt::Display for Election {
             Self::HandedOver { term, from } => write!(f, "leader {from} handed over: standing in term {term}"),
             Self::Won { term } => write!(f, "elected leader of term {term}"),
             Self::QuorumLost { term } => write!(f, "leader of term {term}: lost touch with a majority, standing down"),
+            Self::Contradicted { term, leader, index } => {
+                write!(f, "leader {leader} of term {term} contradicts entry {index}, which is committed: refused")
+            }
         }
     }
 }
@@ -399,6 +410,20 @@ pub enum Stage {
     Committed,
     /// The node has applied it ([`Raft::on_applied`]), and so answered it.
     Applied,
+}
+
+/// Whether a peer's `message` has only numbers a real one could: see [`MAX_NUMBER`]. Those left out
+/// are only ever compared.
+fn plausible(message: &wire::Decoded<'_>) -> bool {
+    let highest = match message {
+        wire::Decoded::RequestVote(m) => m.term(),
+        wire::Decoded::Vote(m) => m.term(),
+        wire::Decoded::AppendEntries(m) => m.term(),
+        wire::Decoded::AppendAck(m) => m.term(),
+        wire::Decoded::InstallSnapshot(m) => m.term().max(m.last_index()).max(m.offset()),
+        _ => 0,
+    };
+    highest <= MAX_NUMBER
 }
 
 /// Times the entries proposed at, up to `index`, as having reached `stage` by `now`.
@@ -767,7 +792,7 @@ impl Raft {
     /// The term of the entry at `index`, if the log holds it (or a snapshot covers it).
     #[must_use]
     pub fn term_at(&self, index: u64) -> Option<u64> {
-        if index + 1 == self.log.first {
+        if index == self.log.first - 1 {
             return Some(self.base_term);
         }
         self.log.term_at(index)
@@ -879,7 +904,7 @@ impl Raft {
     /// one isn't sending to. Any node may lead: a member this node hasn't heard was added.
     pub fn on_message(&mut self, from: NodeId, message: &wire::Decoded<'_>, now: u64) {
         self.now = now;
-        if from == self.config.id {
+        if from == self.config.id || !plausible(message) {
             return;
         }
         let peer = self.peers.iter().position(|p| p.id == from);
@@ -972,9 +997,10 @@ impl Member {
     }
 
     /// From the wire, where an address that isn't UTF-8 is mangled, not refused: it only
-    /// fails to connect.
+    /// fails to connect. Mangled a byte for a byte, as it must still fit the wire's.
     fn read(id: NodeId, learner: u8, peer: &[u8], client: &[u8], admin: &[u8]) -> Self {
-        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let ascii = |b: &[u8]| b.iter().map(|&b| if b.is_ascii() { char::from(b) } else { '?' }).collect();
+        let text = |b: &[u8]| str::from_utf8(b).map_or_else(|_| ascii(b), str::to_owned);
         Self { id, peer: text(peer), client: text(client), admin: text(admin), learner: learner == 1 }
     }
 

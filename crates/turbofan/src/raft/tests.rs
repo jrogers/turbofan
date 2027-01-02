@@ -2240,3 +2240,177 @@ fn an_append_is_filled_to_its_byte_limit() {
         .collect();
     assert_eq!(counts, [25, 1]);
 }
+
+fn hear(raft: &mut Raft, from: u8, message: &impl turbofan_sbe::Encode) -> Outputs {
+    let mut frame = Vec::new();
+    codec::encode_frame(message, &mut frame).unwrap();
+    raft.on_message(NodeId(from), &decode(&frame), 0);
+    raft.take_outputs()
+}
+
+/// A snapshot to entry 3 of term 2, its checksum right, in one chunk.
+fn snapshot_chunk(term: u64) -> wire::InstallSnapshot<'static> {
+    let checksum = crate::snapshot::checksum(3, 2, &[], b"state");
+    let (leader, last_index, last_term) = (1, 3, 2);
+    wire::InstallSnapshot {
+        term,
+        leader,
+        last_index,
+        last_term,
+        offset: 0,
+        done: 1,
+        checksum,
+        member: &[],
+        chunk: b"state",
+    }
+}
+
+/// A term so high that the next would overflow isn't taken, in any message: the node would be left
+/// with none to stand in, or wrap to ones it has voted in. Nor is such an index or offset.
+#[test]
+fn a_number_no_peer_could_have_reached_is_ignored() {
+    let heard = |message: &dyn Fn(&mut Raft, u64) -> Outputs, n: u64| {
+        let mut raft = Raft::new(config(3, &[1, 2, 3]), Meta { term: 2, vote: None }, None, entries(&[1]), 0);
+        raft.role = Role::Leader;
+        raft.peers_changed();
+        raft.take_outputs();
+        message(&mut raft, n);
+        (raft.term(), raft.snapshot_index(), raft.incoming.is_some())
+    };
+    let vote = |raft: &mut Raft, term| hear(raft, 1, &wire::Vote { term, granted: 0, pre_vote: 0, doubt: 0, round: 0 });
+    let request = |raft: &mut Raft, term| {
+        let (candidate, last_index, last_term) = (1, 0, 0);
+        let request = wire::RequestVote { term, candidate, last_index, last_term, pre_vote: 0, round: 0, handover: 0 };
+        hear(raft, 1, &request)
+    };
+    let append = |raft: &mut Raft, term| {
+        let append = wire::AppendEntries {
+            term,
+            leader: 1,
+            prev_index: 0,
+            prev_term: 0,
+            commit: 0,
+            count: 0,
+            entries: &[],
+            last_index: 0,
+            read_round: 0,
+        };
+        hear(raft, 1, &append)
+    };
+    let ack = |raft: &mut Raft, term| {
+        let ack = wire::AppendAck {
+            term,
+            success: 0,
+            index: 1,
+            snapshot_index: 0,
+            protocol: 0,
+            service_version: 0,
+            prev_index: 0,
+            read_round: 0,
+            lease_window: 0,
+        };
+        hear(raft, 1, &ack)
+    };
+    let install = |raft: &mut Raft, term| hear(raft, 1, &wire::InstallSnapshot { done: 0, ..snapshot_chunk(term) });
+    let taken = (MAX_NUMBER, MAX_NUMBER + 1);
+    let both = |message: &dyn Fn(&mut Raft, u64) -> Outputs| (heard(message, taken.0).0, heard(message, taken.1));
+    let only_the_first = (MAX_NUMBER, (2, 0, false));
+    assert_eq!(both(&vote), only_the_first);
+    assert_eq!(both(&request), only_the_first);
+    assert_eq!(both(&append), only_the_first);
+    assert_eq!(both(&ack), only_the_first);
+    assert_eq!(both(&install), only_the_first);
+    let index = |raft: &mut Raft, last_index| {
+        hear(raft, 1, &wire::InstallSnapshot { done: 0, last_index, ..snapshot_chunk(3) })
+    };
+    assert!(heard(&index, MAX_NUMBER).2);
+    assert!(!heard(&index, MAX_NUMBER + 1).2);
+    let offset = |raft: &mut Raft, offset| hear(raft, 1, &wire::InstallSnapshot { offset, ..snapshot_chunk(3) });
+    assert_eq!(heard(&offset, MAX_NUMBER).0, 3);
+    assert_eq!(heard(&offset, MAX_NUMBER + 1).0, 2);
+}
+
+/// A leader whose log has another entry than one committed is refused, and told of, its entries
+/// left out whole; not a panic, which would stop every node it leads.
+#[test]
+fn a_leader_contradicting_what_is_committed_is_refused() {
+    let mut raft = Raft::new(config(3, &[1, 2, 3]), Meta { term: 1, vote: None }, None, entries(&[1, 1, 1]), 0);
+    let append = |term, prev_index, commit, count, entries: &'static [u8]| wire::AppendEntries {
+        term,
+        leader: 1,
+        prev_index,
+        prev_term: 1,
+        commit,
+        count,
+        entries,
+        last_index: 0,
+        read_round: 0,
+    };
+    hear(&mut raft, 1, &append(1, 2, 2, 0, &[]));
+    assert_eq!(raft.commit_index(), 2);
+    let records = |from: u64, term| {
+        let mut out = Vec::new();
+        for index in from..=4 {
+            Record { term, index, payload: b"y" }.encode_into(&mut out);
+        }
+        &*out.leak()
+    };
+    let out = hear(&mut raft, 2, &append(2, 1, 4, 3, records(2, 2)));
+    assert_eq!(out.elections, [Election::Contradicted { term: 2, leader: NodeId(2), index: 2 }]);
+    assert!(matches!(out.persist[..], [Persist::Meta(_)]) && out.sends.is_empty(), "{out:?}");
+    assert_eq!((raft.last_index(), raft.term_at(3), raft.commit_index()), (3, Some(1), 2));
+    // One not committed is replaced.
+    let out = hear(&mut raft, 2, &append(2, 2, 2, 2, records(3, 2)));
+    assert!(out.elections.is_empty());
+    assert_eq!((raft.last_index(), raft.term_at(3)), (4, Some(2)));
+}
+
+/// Records that follow on from the snapshot are of its term or later.
+#[test]
+fn records_of_an_earlier_term_than_the_snapshots_are_ignored() {
+    let snapshot = Snapshot { index: 3, term: 2, len: 5, checksum: 0, members: Vec::new() };
+    let mut raft =
+        Raft::new(config(3, &[1, 2, 3]), Meta { term: 2, vote: None }, Some(snapshot), Entries::default(), 0);
+    let mut append = |terms: &[u64]| {
+        let entries = log(terms);
+        let append = wire::AppendEntries {
+            term: 2,
+            leader: 1,
+            prev_index: 0,
+            prev_term: 0,
+            commit: 0,
+            count: 4,
+            entries: &entries,
+            last_index: 0,
+            read_round: 0,
+        };
+        hear(&mut raft, 1, &append);
+        raft.last_index()
+    };
+    assert_eq!(append(&[1, 1, 1, 1]), 3);
+    assert_eq!(append(&[1, 1, 2, 2]), 4);
+}
+
+/// A snapshot of a later term than its leader's, or with more members than there can be, isn't
+/// taken: the node would have a log of a term it has no record of, or members it can't ship.
+#[test]
+fn a_snapshot_no_leader_could_have_is_ignored() {
+    let taken = |last_term, members: usize| {
+        let mut raft = Raft::new(config(3, &[1, 2, 3]), Meta { term: 1, vote: None }, None, Entries::default(), 0);
+        let member = wire::InstallSnapshotMember { id: 1, learner: 0, peer: b"p", client: b"c", admin: b"a" };
+        let member = vec![member; members];
+        hear(&mut raft, 1, &wire::InstallSnapshot { last_term, member: &member, done: 0, ..snapshot_chunk(2) });
+        raft.incoming.is_some()
+    };
+    assert!(taken(2, MAX_MEMBERS));
+    assert!(!taken(3, 0));
+    assert!(!taken(2, MAX_MEMBERS + 1));
+}
+
+/// An address that isn't UTF-8 still fits the wire, which the node sends it on over.
+#[test]
+fn a_mangled_address_is_no_longer_than_it_was() {
+    let read = Member::read(NodeId(1), 0, &[0xff; 255], "héte".as_bytes(), b"a\xffb");
+    assert!(read.fits());
+    assert_eq!((read.peer.len(), &*read.client, &*read.admin), (255, "héte", "a?b"));
+}

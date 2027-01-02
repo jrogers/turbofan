@@ -177,7 +177,10 @@ impl Raft {
             return;
         }
         // Election safety: one leader a term, so none hears another of its own.
-        debug_assert!(m.term() > self.meta.term || self.role != Role::Leader, "two leaders of term {}", m.term());
+        if m.term() == self.meta.term && self.role == Role::Leader {
+            debug_assert!(cfg!(fuzzing), "two leaders of term {}", m.term());
+            return;
+        }
         if m.term() > self.meta.term || self.role != Role::Follower {
             self.become_follower(m.term(), now);
         }
@@ -187,6 +190,10 @@ impl Raft {
         if m.last_index() <= self.commit {
             // Already has all it covers.
             self.ack(from, true, m.last_index(), m.last_index(), 0);
+            return;
+        }
+        // No leader has an entry of a later term than its own, nor more members than there can be.
+        if m.last_term() > m.term() || m.member().count() > MAX_MEMBERS {
             return;
         }
         // A first chunk starts a snapshot, unless it's one already arriving: then it's a resend.

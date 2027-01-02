@@ -6,8 +6,17 @@ a patch version (0.1.1) doesn't.
 
 ## Unreleased
 
+### Added
+
+- `Election::Contradicted`, to `Config::on_fault`: a leader sent another entry than one this node knows
+  is committed, and was refused.
+
 ### Fixed
 
+- A peer's message that's well formed but that no working node would send no longer stops the nodes that
+  get it, or has them forget a vote: one with a term, index or offset near the highest a `u64` holds, entries
+  that contradict what's committed or go back to an earlier term than the snapshot's, a snapshot of a later
+  term than its leader's, or a member's address that isn't UTF-8 and grew too long to send on.
 - A node whose `meta` file is gone or damaged, with a log or a snapshot still there, no longer starts
   as if it had never voted: it could vote twice in a term, and two leaders be elected. Nor does one
   whose log starts after entries no snapshot holds, which panicked, or named no cause. Both are refused

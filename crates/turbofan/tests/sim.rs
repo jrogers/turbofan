@@ -95,7 +95,7 @@ use turbofan::log::{DirChange, MAX_SEGMENT_BYTES, filler, is_filler};
 use turbofan::meta::{Meta, MetaFile, OnDisk};
 use turbofan::node::{self, ConnId, Node, SaveSnapshot};
 use turbofan::pipeline::{Batch, Pipeline};
-use turbofan::raft::{Entries, MAX_MEMBERS, MAX_READ_BYTES, Member, NodeId, Persist, Role, Snapshot};
+use turbofan::raft::{Election, Entries, MAX_MEMBERS, MAX_READ_BYTES, Member, NodeId, Persist, Role, Snapshot};
 use turbofan::storage::{Simulated, Storage};
 use turbofan::{CloseReason, Ctx, Service, SessionId, SnapshotWriter, driver, snapshot};
 
@@ -1837,6 +1837,8 @@ impl Sim {
     fn flush(&mut self, id: NodeId) {
         let sim_node = self.nodes.get_mut(&id).unwrap();
         let taken = sim_node.pipeline.take(sim_node.node.as_mut().unwrap());
+        let contradicted = taken.elections.iter().find(|e| matches!(e, Election::Contradicted { .. }));
+        assert_eq!(contradicted, None, "seed {}: node {id} was sent another entry than one committed", self.seed);
         for (to, frame) in taken.peer_appends.into_iter().chain(taken.peer_sends) {
             self.send_peer(id, to, frame);
         }

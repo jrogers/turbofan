@@ -13,6 +13,8 @@ rust-version = "1.94"
 # Deny rather than forbid, so a reviewed exception can `#[allow]` it locally with a reason.
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
+# cargo-fuzz sets it.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.lints.clippy]
 missing_errors_doc = "warn"
