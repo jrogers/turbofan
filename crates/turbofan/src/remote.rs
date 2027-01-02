@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,11 @@ use crate::wire;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long to wait before trying again when no member answers, or there's no leader yet.
 const RETRY: Duration = Duration::from_millis(50);
+/// The least time between asking a [`Supplier`] for credentials: a client looking for a leader
+/// connects many times a second.
+const CREDENTIALS_EVERY: Duration = Duration::from_secs(1);
+/// How long a [`Supplier`] has to give them: half the default session timeout, to ask again within it.
+const CREDENTIALS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Responses waiting for [`ClusterClient::recv`]; past this the client stops reading the
 /// connection until they're taken.
 const MAX_QUEUED_EVENTS: usize = 4096;
@@ -77,6 +83,8 @@ pub struct ClusterClient {
 impl ClusterClient {
     /// A session with the cluster of `service_id` whose members take clients at `addrs`, with
     /// `credentials` for the service to check, sending a keepalive every `keepalive` while idle.
+    /// It sends them again each time it connects: for any that expire,
+    /// [`ClusterClient::connect_with`].
     ///
     /// # Errors
     ///
@@ -91,7 +99,7 @@ impl ClusterClient {
         credentials: impl Into<Vec<u8>>,
         keepalive: Duration,
     ) -> Result<Self, ClientConfigError> {
-        Ok(Self::start(Client::new(addrs, credentials, keepalive)?, service_id, None))
+        Ok(Self::start(Client::new(addrs, credentials, keepalive)?, service_id, None, None))
     }
 
     /// As [`ClusterClient::connect`], over TLS: for a cluster with
@@ -111,14 +119,62 @@ impl ClusterClient {
         keepalive: Duration,
         tls: ClientTls,
     ) -> Result<Self, ClientConfigError> {
-        Ok(Self::start(Client::new(addrs, credentials, keepalive)?, service_id, Some(tls)))
+        Ok(Self::start(Client::new(addrs, credentials, keepalive)?, service_id, Some(tls), None))
     }
 
-    fn start(client: Client, service_id: u32, tls: Option<ClientTls>) -> Self {
+    /// As [`ClusterClient::connect`], or with `tls`, [`ClusterClient::connect_tls`], asking
+    /// `credentials` for them each time it connects rather than sending the same ones: for a token
+    /// that expires or is rotated, which would else close the session at the next failover. They
+    /// may be fetched as they're asked for, or come from a copy the caller keeps fresh, so that a
+    /// failover needn't wait for them.
+    ///
+    /// It's asked once a second at most, those it gave serving any connection made meanwhile, so
+    /// give none about to expire. With `None`, too many bytes ([`codec::MAX_PAYLOAD_BYTES`]) or nothing
+    /// within five seconds, it's asked again a second later, and until it gives some the client
+    /// doesn't connect: the cluster closes a session away for its session timeout. The service must
+    /// give them all the same principal, or it refuses them, which closes the session.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # use turbofan::ClusterClient;
+    /// # async fn fetch_token() -> Result<String, std::io::Error> { Ok(String::new()) }
+    /// # fn connect() -> Result<(), Box<dyn std::error::Error>> {
+    /// let credentials = || async { fetch_token().await.ok().map(String::into_bytes) };
+    /// let session = ClusterClient::connect_with(["10.0.0.1:7101"], 1, credentials, Duration::from_millis(500), None)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// If `addrs` is empty, or `keepalive` is zero.
+    ///
+    /// # Panics
+    ///
+    /// As [`ClusterClient::connect`].
+    pub fn connect_with<F>(
+        addrs: impl IntoIterator<Item = impl Into<String>>,
+        service_id: u32,
+        mut credentials: impl FnMut() -> F + Send + 'static,
+        keepalive: Duration,
+        tls: Option<ClientTls>,
+    ) -> Result<Self, ClientConfigError>
+    where
+        F: Future<Output = Option<Vec<u8>>> + Send + 'static,
+    {
+        // Its own are replaced before it first connects.
+        let client = Client::new(addrs, Vec::new(), keepalive)?;
+        let supplier = Supplier { ask: Box::new(move || Box::pin(credentials())), gave: None };
+        Ok(Self::start(client, service_id, tls, Some(supplier)))
+    }
+
+    fn start(client: Client, service_id: u32, tls: Option<ClientTls>, supplier: Option<Supplier>) -> Self {
         let (commands, rx) = mpsc::channel(64);
         let (tx, events) = mpsc::channel(MAX_QUEUED_EVENTS);
         let (applied_tx, applied) = watch::channel(0);
-        let task = tokio::spawn(run(client, service_id, tls, rx, tx, applied_tx));
+        let task = tokio::spawn(run(client, service_id, tls, rx, tx, applied_tx, supplier));
         Self { commands, events, applied, task }
     }
 
@@ -208,6 +264,7 @@ async fn run(
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
     applied: watch::Sender<u64>,
+    mut supplier: Option<Supplier>,
 ) {
     let start = Instant::now();
     let now = || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -219,6 +276,7 @@ async fn run(
     // reads on one task isn't left waiting on its own sends.
     let mut waiting: Option<Event> = None;
     loop {
+        renew(&mut client, &mut supplier).await;
         let Ok(stream) = handshake(client.target(), &hello, wire::Role::Client, &[], tls.as_ref()).await else {
             client.on_disconnected();
             tokio::time::sleep(RETRY).await;
@@ -282,6 +340,29 @@ async fn run(
                 None => {}
             }
         }
+    }
+}
+
+/// Credentials on their way from a [`Supplier`], or `None` if it has none to give.
+type Asked = Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>>;
+
+/// Where a session's credentials come from, if they aren't fixed ([`ClusterClient::connect_with`]).
+struct Supplier {
+    ask: Box<dyn FnMut() -> Asked + Send>,
+    /// When it last gave some.
+    gave: Option<Instant>,
+}
+
+/// Gives `client` the credentials to connect with next, asking until there are some.
+async fn renew(client: &mut Client, supplier: &mut Option<Supplier>) {
+    let Some(supplier) = supplier else { return };
+    while supplier.gave.is_none_or(|at| at.elapsed() >= CREDENTIALS_EVERY) {
+        let given = tokio::time::timeout(CREDENTIALS_TIMEOUT, (supplier.ask)()).await.ok().flatten();
+        if given.is_some_and(|credentials| client.set_credentials(credentials).is_ok()) {
+            supplier.gave = Some(Instant::now());
+            return;
+        }
+        tokio::time::sleep(CREDENTIALS_EVERY).await;
     }
 }
 

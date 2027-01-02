@@ -225,13 +225,10 @@ impl Client {
         keepalive: Duration,
     ) -> Result<Self, ClientConfigError> {
         let addrs: Vec<String> = addrs.into_iter().map(Into::into).collect();
-        let credentials = credentials.into();
         if addrs.is_empty() {
             return Err(ClientConfigError::NoAddresses);
         }
-        if credentials.len() > MAX_PAYLOAD_BYTES {
-            return Err(ClientConfigError::CredentialsTooLong);
-        }
+        let credentials = checked_credentials(credentials)?;
         if keepalive.is_zero() {
             return Err(ClientConfigError::ZeroKeepalive);
         }
@@ -259,6 +256,20 @@ impl Client {
             queries: BTreeMap::new(),
             answers: VecDeque::new(),
         })
+    }
+
+    /// Replaces the credentials, for a caller whose expire or are rotated: the next connection
+    /// opens the session, or reattaches to it, with these. The one that's up isn't touched, as the
+    /// cluster checked it when it was made. Renew them before the old ones stop working: a
+    /// reattachment refused closes the session. The service must give them the principal the
+    /// session was opened with, or it's refused.
+    ///
+    /// # Errors
+    ///
+    /// If they're over [`MAX_PAYLOAD_BYTES`]: those it had are kept.
+    pub fn set_credentials(&mut self, credentials: impl Into<Vec<u8>>) -> Result<(), ClientConfigError> {
+        self.credentials = checked_credentials(credentials)?;
+        Ok(())
     }
 
     /// Where to connect.
@@ -623,6 +634,15 @@ impl Client {
     }
 }
 
+/// `credentials`, if they fit in a `Connect`.
+fn checked_credentials(credentials: impl Into<Vec<u8>>) -> Result<Vec<u8>, ClientConfigError> {
+    let credentials = credentials.into();
+    if credentials.len() > MAX_PAYLOAD_BYTES {
+        return Err(ClientConfigError::CredentialsTooLong);
+    }
+    Ok(credentials)
+}
+
 fn push_frame(frames: &mut Vec<Vec<u8>>, message: &impl turbofan_sbe::Encode) {
     let mut frame = Vec::new();
     codec::encode_frame(message, &mut frame).expect("client messages are within their limits");
@@ -708,6 +728,21 @@ mod tests {
         assert_eq!((client.applied(), client.unacked()), (2, 1));
         deliver(&mut client, &frame(&wire::KeepAliveAck { applied_seq: 1 }));
         assert_eq!((client.applied(), client.unacked()), (2, 1), "never back");
+    }
+
+    /// Renewed credentials go with the next connection, not the one that's up; too long, they're
+    /// refused, and those before kept.
+    #[test]
+    fn renewed_credentials_go_with_the_next_connection() {
+        let mut client = open();
+        client.set_credentials(b"renewed".to_vec()).unwrap();
+        assert!(client.take_frames().is_empty(), "nothing on the connection that's up");
+        let too_long = client.set_credentials(vec![0; MAX_PAYLOAD_BYTES + 1]);
+        assert_eq!(too_long, Err(ClientConfigError::CredentialsTooLong));
+        client.on_disconnected();
+        client.on_connected(1);
+        let reattach = wire::Reattach { session: 9, last_egress_seq: 0, epoch: 0, credentials: b"renewed" };
+        assert_eq!(client.take_frames(), [frame(&reattach)]);
     }
 
     /// `close` says so to the cluster, once a session is open on the connection.

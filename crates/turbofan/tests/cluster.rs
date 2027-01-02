@@ -7,7 +7,8 @@
 
 use std::io;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use turbofan::client::Event;
 use turbofan::driver;
@@ -111,6 +112,56 @@ async fn a_leader_told_to_stop_hands_over_first() {
     let stopped = tokio::time::timeout(Duration::from_secs(5), cluster.nodes[follower].take().unwrap()).await;
     assert!(stopped.unwrap().unwrap().is_ok());
     assert_eq!(usize::from(admin(new).status().await.unwrap().leader) - 1, new, "the leader stays");
+}
+
+/// A client given a source of credentials asks it each time it connects, once a second at most: a
+/// source that hangs, or has none, is asked again, rather than the session given up, and after
+/// every node restarts the session carries on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn credentials_are_asked_for_at_each_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::new(dir.path(), |_| None);
+    // What the source has, and how often it's been asked.
+    let source = Arc::new(Mutex::new((Some(b"ok".to_vec()), 0_u64)));
+    let asked = source.clone();
+    let credentials = move || {
+        let mut source = asked.lock().unwrap();
+        source.1 += 1;
+        let (given, hangs) = (source.0.clone(), source.1 == 1);
+        async move {
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            given
+        }
+    };
+    let started = Instant::now();
+    let keepalive = Duration::from_millis(500);
+    let mut client =
+        ClusterClient::connect_with(cluster.client_addrs(), SERVICE_ID, credentials, keepalive, None).unwrap();
+    exchange(&mut cluster, &mut client, 1, 10).await;
+
+    // Past the second in which those it gave are used again.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    source.lock().unwrap().0 = None;
+    let before = source.lock().unwrap().1;
+    for i in 0..3 {
+        cluster.kill(i).await;
+    }
+    for i in 0..3 {
+        cluster.start(i);
+    }
+    let asked_twice = async {
+        while source.lock().unwrap().1 < before + 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), asked_twice).await.expect("asked again, with none to give");
+    source.lock().unwrap().0 = Some(b"ok".to_vec());
+    // The same session: a new one's messages would have to start from 1.
+    exchange(&mut cluster, &mut client, 11, 20).await;
+    let asked = source.lock().unwrap().1;
+    assert!(asked <= started.elapsed().as_secs() + 1, "asked {asked} times in {:?}", started.elapsed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

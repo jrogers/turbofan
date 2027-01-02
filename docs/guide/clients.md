@@ -130,6 +130,48 @@ flight as the leader changes is asked again of the new one, and answered once.
 - **`Closed`**: the session closed first.
 - **`Full`** or **`TooLong`**: refused before it was sent, as `send` refuses a message.
 
+## Credentials that expire
+
+The client sends its credentials each time it connects, not only the first: after a failover, or a
+dropped connection, the leader checks them again. `connect` sends the same ones every time, so if
+they've expired, or been rotated, they're refused, and the session is over. For those, give
+`connect_with` a function that it asks for them as it connects:
+
+```rust,no_run
+# use std::time::Duration;
+# use turbofan::ClusterClient;
+# async fn fetch_token() -> Result<Vec<u8>, std::io::Error> { Ok(Vec::new()) }
+# fn connect() -> Result<(), Box<dyn std::error::Error>> {
+let members = ["10.0.0.1:7101", "10.0.0.2:7101", "10.0.0.3:7101"];
+let credentials = || async { fetch_token().await.ok() };
+let session = ClusterClient::connect_with(members, 1, credentials, Duration::from_millis(500), None)?;
+# Ok(())
+# }
+```
+
+Here a failover waits for the token to be fetched, and can't end while it can't be. To avoid both,
+fetch it ahead of time, and hand over the latest:
+
+```rust,no_run
+# use std::time::Duration;
+# use turbofan::ClusterClient;
+# fn connect(token: tokio::sync::watch::Receiver<Vec<u8>>) -> Result<(), Box<dyn std::error::Error>> {
+# let members = ["10.0.0.1:7101"];
+// `token`: a `watch::Receiver` of what a task of your own fetches before the last one expires.
+let credentials = move || std::future::ready(Some(token.borrow().clone()));
+let session = ClusterClient::connect_with(members, 1, credentials, Duration::from_millis(500), None)?;
+# Ok(())
+# }
+```
+
+It's asked once a second at most, and what it gave serves any connection made meanwhile, so don't
+give a token about to expire. If it gives `None`, or nothing within five seconds, it's asked again a
+second later; it's the caller's to log why. Until it gives some the client stays disconnected, and
+the cluster closes the session at its session timeout, as it would any client that's gone.
+
+The service must give them all the same principal: a client that reattaches as anyone else is
+refused, which closes the session. The last argument is the `ClientTls`, for a cluster with TLS.
+
 ## When it doesn't hold
 
 A session is the unit of the guarantee. It ends when:
@@ -142,7 +184,9 @@ A session is the unit of the guarantee. It ends when:
 - **The leader hears nothing from it for the session timeout**, a client cut off too long: the
   session closes with `CloseReason::Timeout`.
 - **The service closes it**: `CloseReason::Service`.
-- **The service refuses its credentials**: `CloseReason::Refused`, with no session opened. A
+- **The service refuses its credentials**: `CloseReason::Refused`, with no session opened, or,
+  refused as the client reattaches, with the one it had over (see
+  [Credentials that expire](#credentials-that-expire)). A
   cluster at `MAX_SESSIONS` refuses with `CloseReason::NoSession`, which is also the answer to
   reattaching to a session that has since closed, or to one a promoted or restored cluster
   opened under the same ID after it split from the client's (the client names the epoch it was
@@ -207,7 +251,8 @@ another runtime, or one that polls its sockets itself. The caller:
    or after a pause), and calls `on_disconnected` when a connection fails or drops;
 5. takes what the cluster said with `poll_event`, and queries' answers with `poll_answer`.
 
-`send`, `applied` and `close` are as on `ClusterClient`; `query` returns the query's ID, which
+`set_credentials` replaces what the next connection sends. `send`, `applied` and `close` are as on
+`ClusterClient`; `query` returns the query's ID, which
 its `client::Answer` has. The task behind `ClusterClient`, `run`
 in `src/remote.rs`, is this loop on tokio, and the place to start.
 

@@ -291,6 +291,19 @@ impl<S: Service> Cluster<S> {
         Ok(ClientId(id))
     }
 
+    /// Replaces `client`'s credentials, for its next connection: see [`Client::set_credentials`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::set_credentials`].
+    pub fn set_credentials(
+        &mut self,
+        client: ClientId,
+        credentials: impl Into<Vec<u8>>,
+    ) -> Result<(), ClientConfigError> {
+        self.clients[client.0].client.set_credentials(credentials)
+    }
+
     /// Sends `payload` from `client`: see [`Client::send`].
     ///
     /// # Errors

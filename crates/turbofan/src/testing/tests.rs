@@ -1,7 +1,9 @@
 use std::io::Read;
+use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::node::{Ctx, SnapshotWriter};
+use crate::wire::CloseReason;
 
 const MS: Duration = Duration::from_millis(1);
 
@@ -447,4 +449,60 @@ fn faults_lose_and_delay_messages_between_nodes() {
     cluster.set_faults(0, Duration::ZERO);
     cluster.run_for(100 * MS);
     assert_eq!(observe(&mut cluster), (0, 10 * MS, 10 * MS));
+}
+
+/// Takes clients with the credentials that are good now, all as one principal, and answers each
+/// message with its own text.
+struct Rotating {
+    good: Arc<Mutex<&'static [u8]>>,
+}
+
+impl Service for Rotating {
+    fn authenticate(&self, credentials: &[u8]) -> Option<Vec<u8>> {
+        (credentials == *self.good.lock().unwrap()).then(|| b"desk".to_vec())
+    }
+
+    fn on_message(&mut self, ctx: &mut Ctx, session: SessionId, payload: &[u8]) {
+        ctx.send(session, payload).expect("as long as a message in");
+    }
+
+    fn snapshot(&self) -> SnapshotWriter {
+        Box::new(|_| Ok(()))
+    }
+
+    fn restore(&mut self, _from: &mut dyn Read) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The service's credentials change, then the leader fails: a client that renewed its own keeps its
+/// session, with nothing lost or doubled, and one that didn't is refused, and loses it.
+#[test]
+fn a_session_with_renewed_credentials_survives_a_failover() {
+    let good = Arc::new(Mutex::new(&b"old"[..]));
+    let shared = good.clone();
+    let mut cluster = Cluster::new(3, move |_| Rotating { good: shared.clone() });
+    let (alice, bob) = (cluster.connect(b"old").unwrap(), cluster.connect(b"old").unwrap());
+    for client in [alice, bob] {
+        cluster.send(client, b"before").unwrap();
+    }
+    let answered = |c: &Cluster<Rotating>, client, count| {
+        c.peek_events(client).filter(|e| matches!(e, Event::Message(_))).count() == count
+    };
+    assert!(cluster.run_until(Duration::from_secs(1), |c| answered(c, alice, 1) && answered(c, bob, 1)));
+    let session = cluster.session(alice);
+
+    *good.lock().unwrap() = b"new";
+    cluster.set_credentials(alice, b"new").unwrap();
+    cluster.crash(cluster.leader().unwrap());
+    for client in [alice, bob] {
+        cluster.send(client, b"after").unwrap();
+    }
+    assert!(cluster.run_until(Duration::from_secs(5), |c| answered(c, alice, 2) && c.client(bob).is_closed()));
+    assert_eq!(cluster.session(alice), session);
+    let opened = Event::Opened(session.unwrap());
+    let (before, after) = (Event::Message(b"before".to_vec()), Event::Message(b"after".to_vec()));
+    assert_eq!(cluster.events(alice), [opened.clone(), before, opened, after]);
+    let refused = Event::Closed { reason: CloseReason::Refused, unapplied: 1 };
+    assert_eq!(cluster.events(bob).last(), Some(&refused));
 }
