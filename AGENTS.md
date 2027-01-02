@@ -46,7 +46,7 @@ before writing code.
 - `scripts/coverage.sh` (cargo-llvm-cov, nightly) reports which lines and branches of the core the
   simulation (`SIM_SEEDS`, 2000 by default) and `cluster.rs` never reach, into `target/coverage`:
   a fault the sim doesn't make, or dead code. Not run in CI.
-- `scripts/fuzz.sh` fuzzes what the cluster reads from the network (`crates/turbofan/fuzz`,
+- `scripts/fuzz.sh` fuzzes what the cluster reads from the network and its disk (`crates/turbofan/fuzz`,
   outside the workspace; nightly and cargo-fuzz). `check.sh` only checks it builds.
 - Releasing: both crates share the workspace version. Bump it, unless a breaking change already did (and `cargo update -w` both lock files, the
   fuzz crate's too), date its `CHANGELOG.md` section, set the docs' dependency lines to it (`git grep

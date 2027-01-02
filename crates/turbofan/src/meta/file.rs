@@ -1,7 +1,7 @@
 //! The file a [`Meta`] is kept in.
 
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read as _};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -59,6 +59,13 @@ impl MetaFile {
             crate::log::sync_dir(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
         }
         let Some((generation, meta)) = latest(&file)? else {
+            // A first save, torn, leaves the first slot unwritten. Else both are damaged, and with them
+            // a vote this node may have given: it mustn't give another.
+            let mut first = Vec::new();
+            (&file).take(crate::widen(SLOT)).read_to_end(&mut first)?;
+            if first.iter().any(|&byte| byte != 0) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "meta: the term and vote are damaged"));
+            }
             return Ok((Self { file, generation: 0, on_disk }, Meta::default()));
         };
         // Saved again where it is, as the same bytes, so that it's durable: a node killed between a

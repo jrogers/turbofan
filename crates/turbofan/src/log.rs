@@ -376,6 +376,11 @@ impl Log {
         self.lock.try_clone()
     }
 
+    /// The index its first record has, or would.
+    pub(crate) fn first_index(&self) -> u64 {
+        self.segments[0]
+    }
+
     /// The index the next record must have.
     #[must_use]
     pub fn next_index(&self) -> u64 {

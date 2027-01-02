@@ -4,6 +4,15 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
+## Unreleased
+
+### Fixed
+
+- A node whose `meta` file is gone or damaged, with a log or a snapshot still there, no longer starts
+  as if it had never voted: it could vote twice in a term, and two leaders be elected. Nor does one
+  whose log starts after entries no snapshot holds, which panicked, or named no cause. Both are refused
+  with an error that says what's missing, and `inspect` says so too. Replace the node.
+
 ## 0.15.8 (2027-01-02)
 
 ### Fixed

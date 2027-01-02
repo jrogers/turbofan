@@ -1,6 +1,6 @@
 [package]
 name = "turbofan-fuzz"
-description = "cargo-fuzz targets for what turbofan reads from the network"
+description = "cargo-fuzz targets for what turbofan reads from the network and its disk"
 version = "0.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -34,6 +34,13 @@ bench = false
 [[bin]]
 name = "client"
 path = "fuzz_targets/client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "disk"
+path = "fuzz_targets/disk.rs"
 test = false
 doc = false
 bench = false

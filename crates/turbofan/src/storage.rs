@@ -57,7 +57,8 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// If it can't be read, is damaged, or can't be made durable.
+    /// If it can't be read, is damaged, or can't be made durable: the log's tail dropped for damage
+    /// isn't an error ([`Log::in_doubt`]).
     pub fn open(dir: &Path, fsync: Fsync, window_bytes: usize) -> io::Result<Opened> {
         let log = |dir: &Path, recover: &mut dyn FnMut(Record<'_>)| Log::open(dir, fsync, recover);
         Self::open_with(dir, window_bytes, None, log)
@@ -102,13 +103,21 @@ impl Storage {
         }
         let snapshot = snapshot::load(&snapshots)?;
         let mut entries = Entries::default();
-        let mut log = open_log(&dir.join("log"), &mut |record| entries.recover(record, window_bytes))?;
+        let mut newest = 0;
+        let mut log = open_log(&dir.join("log"), &mut |record| {
+            newest = newest.max(record.term);
+            entries.recover(record, window_bytes);
+        })?;
         log.resume(snapshot.as_ref().map(|(s, _)| (s.index, s.term)), &mut entries)?;
         let meta_path = dir.join("meta");
         let (meta_file, meta) = match &simulated {
             None => MetaFile::open(&meta_path)?,
             Some(simulated) => MetaFile::open_simulated(&meta_path, simulated.meta_on_disk)?,
         };
+        let at = snapshot.as_ref().map(|(s, _)| (s.index, s.term));
+        if let Some(why) = missing(meta.term, newest, at, log.first_index()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
         let storage = Self {
             dir: dir.to_owned(),
             log,
@@ -219,6 +228,21 @@ impl Storage {
     }
 }
 
+/// Why a node mustn't start, if what it has can't be all it had: files gone, or the term and vote
+/// damaged. `term` is the one saved, `newest` the latest of the log's records, `snapshot` its index and
+/// term, and `first` the log's first index.
+pub(crate) fn missing(term: u64, newest: u64, snapshot: Option<(u64, u64)>, first: u64) -> Option<String> {
+    let (index, snapshot_term) = snapshot.unwrap_or((0, 0));
+    let newest = newest.max(snapshot_term);
+    // Saved before anything of it is written. A vote this node gave may be gone with it, and it mustn't
+    // give another.
+    if term < newest {
+        return Some(format!("meta: the term saved, {term}, is before the log's or snapshot's, {newest}"));
+    }
+    // Compacted only up to a snapshot, the log starts no later than what follows one.
+    (first > index + 1).then(|| format!("the log starts at entry {first}, and nothing has those after {index}"))
+}
+
 /// What a write read: records, snapshot chunks (index, offset, bytes), and the answers to
 /// captures, for admin connections.
 pub type Done = (Vec<Vec<u8>>, Vec<(u64, u64, Vec<u8>)>, Vec<(ConnId, Vec<u8>)>);
@@ -274,7 +298,8 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut storage, ..) = Storage::open(dir.path(), Fsync::EachBatch, usize::MAX).unwrap();
         let replaced = batch(vec![Persist::TruncateFrom(3), Persist::Append(records(2, 3..=3))]);
-        storage.write(&[batch(vec![Persist::Append(records(1, 1..=4))]), replaced]).unwrap();
+        let term = batch(vec![Persist::Meta(Meta { term: 2, vote: None })]);
+        storage.write(&[term, batch(vec![Persist::Append(records(1, 1..=4))]), replaced]).unwrap();
         let expected = [(1, 1), (2, 1), (3, 2)];
         assert_eq!(terms(&storage.log.read(1, usize::MAX).unwrap()), expected);
         drop(storage);
@@ -309,7 +334,9 @@ pub(crate) mod tests {
         for replace_log in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let snapshots = dir.path().join("snapshots");
-            drop(Storage::open(dir.path(), Fsync::Never, usize::MAX).unwrap());
+            let (mut storage, ..) = Storage::open(dir.path(), Fsync::Never, usize::MAX).unwrap();
+            storage.meta.save(Meta { term: 1, vote: None }).unwrap();
+            drop(storage);
             // A segment a record.
             let mut log = Log::open_simulated(&dir.path().join("log"), 1, Vec::new(), |_| {}).unwrap();
             log.append(&records(1, 1..=5)).unwrap();
@@ -366,5 +393,37 @@ pub(crate) mod tests {
         let detail = String::from_utf8_lossy(m.detail()).into_owned();
         assert_eq!((*conn, m.refused(), m.snapshot_index(), m.to()), (9, 0, 3, 5), "{detail}");
         assert!(Path::new(&detail).join("log").join(format!("{:020}.log", 4)).exists());
+    }
+
+    /// A node that has lost its term and vote, or what came before its log, doesn't start, rather than
+    /// vote again in a term, or go on without some of its state. One with nothing is new.
+    #[test]
+    fn a_node_missing_some_of_what_it_had_does_not_start() {
+        let refused = |harm: &dyn Fn(&Path)| {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut storage, ..) = Storage::open(dir.path(), Fsync::Never, usize::MAX).unwrap();
+            // Both of its slots written.
+            for term in [1, 2] {
+                storage.meta.save(Meta { term, vote: None }).unwrap();
+            }
+            storage.log.reset(4).unwrap();
+            storage.log.append(&records(2, 4..=5)).unwrap();
+            let snapshots = storage.snapshots.clone();
+            snapshot::save(&snapshots, 3, 2, Vec::new(), Box::new(|_| Ok(())), false).unwrap();
+            drop(storage);
+            harm(dir.path());
+            let opened = Storage::open(dir.path(), Fsync::Never, usize::MAX);
+            opened.err().map(|e| (e.kind(), e.to_string()))
+        };
+        let damaged = |what: &str| Some((io::ErrorKind::InvalidData, what.to_owned()));
+        let remove = |file: &'static str| move |dir: &Path| fs::remove_file(dir.join(file)).unwrap();
+        assert_eq!(refused(&|_| ()), None);
+        let gone = damaged("meta: the term saved, 0, is before the log's or snapshot's, 2");
+        assert_eq!(refused(&remove("meta")), gone);
+        let rot = |dir: &Path| fs::write(dir.join("meta"), [7; 64]).unwrap();
+        assert_eq!(refused(&rot), damaged("meta: the term and vote are damaged"));
+        let gap = damaged("the log starts at entry 4, and nothing has those after 0");
+        assert_eq!(refused(&remove("snapshots/00000000000000000003.snapshot")), gap);
+        assert_eq!(refused(&|dir| fs::remove_dir_all(dir).unwrap()), None, "a new node");
     }
 }

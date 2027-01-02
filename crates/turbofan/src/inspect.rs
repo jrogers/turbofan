@@ -41,7 +41,9 @@ pub(crate) fn inspect(data_dir: &Path) -> io::Result<String> {
     };
     let doubt = log::doubt(&log_dir)?;
 
-    match if meta.exists() { MetaFile::read(&meta)? } else { None } {
+    let meta = if meta.exists() { MetaFile::read(&meta)? } else { None };
+    let term = meta.map_or(0, |meta| meta.term);
+    match meta {
         Some(meta) => {
             let vote = meta.vote.map_or("no vote".to_owned(), |id| format!("voted for node {id}"));
             line(format!("term {}, {vote}", meta.term));
@@ -80,8 +82,20 @@ pub(crate) fn inspect(data_dir: &Path) -> io::Result<String> {
     for member in logged.or(snapshot.as_ref().map(|s| s.members.as_slice())).unwrap_or_default() {
         line(format!("member {} {}: {}", member.id, if member.learner { "learner" } else { "voter" }, member.peer));
     }
-    match &doubt {
-        Some(said) if said.is_empty() => line("in doubt: what was dropped wasn't recorded".to_owned()),
+    // A log that gives way to the snapshot starts over from it.
+    let from = if covering.is_some() { 0 } else { first.map_or(next_index, |(index, _)| index) };
+    let newest = last.map_or(0, |(_, term)| term);
+    if let Some(why) = crate::storage::missing(term, newest, snapshot.as_ref().map(at), from) {
+        line(format!("missing some of what it had, so the node won't start: {why}"));
+    }
+    tell_damage(doubt.as_deref(), cut.as_ref(), line);
+    Ok(out)
+}
+
+/// What was dropped from the log, and what would be.
+fn tell_damage(doubt: Option<&str>, cut: Option<&log::Cut>, mut line: impl FnMut(String)) {
+    match doubt {
+        Some("") => line("in doubt: what was dropped wasn't recorded".to_owned()),
         Some(said) => said.lines().for_each(|cut| line(format!("in doubt: {cut}"))),
         None => line("not in doubt".to_owned()),
     }
@@ -90,7 +104,6 @@ pub(crate) fn inspect(data_dir: &Path) -> io::Result<String> {
         Some(cut) => line(format!("damaged, and in doubt once started: {cut}")),
         None => {}
     }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -181,6 +194,10 @@ mod tests {
         fs::remove_file(dir.path().join("meta")).unwrap();
         let told = inspect(dir.path()).unwrap();
         assert!(told.contains("term: none saved\n") && told.contains("last entry: 4 of term 1\n"), "{told}");
+        assert!(
+            told.contains("won't start: meta: the term saved, 0, is before the log's or snapshot's, 1\n"),
+            "{told}"
+        );
         let dir = tempfile::tempdir().unwrap();
         save_snapshot(dir.path(), 2);
         let told = inspect(dir.path()).unwrap();

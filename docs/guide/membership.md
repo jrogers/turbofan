@@ -68,6 +68,10 @@ remove it, then add a new one with an empty data directory. In a three-node clus
 two voters for a while, and no room for another failure: add first, then remove, if the cluster
 has room for one more member.
 
+A node also refuses to start if some of what it had is gone: its `meta` file is missing or damaged,
+so it may have voted and not know it, or its log starts after entries that no snapshot holds. Replace
+it too: don't delete or copy in files to get it to start.
+
 ## A log in doubt
 
 A node that finds a damaged record in its log as it starts drops it, and everything after it:
