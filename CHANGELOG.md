@@ -14,6 +14,8 @@ a patch version (0.1.1) doesn't.
   `client::Client::set_credentials`; and `testing::Cluster::set_credentials`, to test it.
 - `ClusterClient::status`, a `watch` of whether the session is connected, and `client::Client`'s: a
   client wasn't told when it lost the cluster, only, by another `Event::Opened`, when it was back.
+- `Ctx::index`, the log index of the entry a service is applying, to match its records to a capture;
+  and `Ctx::with_index`, for its tests.
 
 ## 0.15.9 (2027-01-02)
 

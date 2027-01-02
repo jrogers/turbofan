@@ -128,6 +128,7 @@ pub trait Service: Send {
 #[derive(Debug, Default)]
 pub struct Ctx {
     pub(super) now: u64,
+    pub(super) index: u64,
     pub(super) service_version: u32,
     pub(super) effects: Vec<Effect>,
 }
@@ -158,13 +159,20 @@ impl Ctx {
     /// callbacks with it, then look at [`Ctx::take_effects`].
     #[must_use]
     pub fn new(now: u64) -> Self {
-        Self { now, service_version: 0, effects: Vec::new() }
+        Self { now, index: 0, service_version: 0, effects: Vec::new() }
     }
 
     /// The same, as if the cluster ran `version` of the service's behaviour.
     #[must_use]
     pub fn with_service_version(mut self, version: u32) -> Self {
         self.service_version = version;
+        self
+    }
+
+    /// The same, as if applying the entry at `index`: 0 without it.
+    #[must_use]
+    pub fn with_index(mut self, index: u64) -> Self {
+        self.index = index;
         self
     }
 
@@ -178,6 +186,24 @@ impl Ctx {
     #[must_use]
     pub fn now(&self) -> u64 {
         self.now
+    }
+
+    /// The log index of the entry being applied: the same on every node, and when it's replayed. It
+    /// says where in the log something happened, to match a service's records and logs to a capture
+    /// ([`Admin::capture`](crate::Admin::capture)), a snapshot or the metrics. In
+    /// [`Service::on_session_open`] it's the session's ID.
+    ///
+    /// It only goes up, but it isn't a count, nor one callback's alone: the log has entries the
+    /// service isn't told of, and one entry may fire many timers, or run
+    /// [`Service::on_session_close`] for a session the service just closed. And a standby promoted,
+    /// or a cluster restored from a backup, goes on from the index it had, so may use again those
+    /// the lost cluster gave to other entries.
+    ///
+    /// A service that begins to keep it, or to send it, behaves differently from its version
+    /// before: in a rolling upgrade, only from a new [`Ctx::service_version`] on.
+    #[must_use]
+    pub fn index(&self) -> u64 {
+        self.index
     }
 
     /// The version of the service's behaviour the cluster runs, as activated: the same on every

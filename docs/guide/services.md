@@ -28,6 +28,7 @@ And what a callback can do:
 | `Ctx` | Does |
 |---|---|
 | `now()` | Cluster time in nanoseconds: the leader's clock when the entry was logged. |
+| `index()` | The log index of the entry being applied (see [Where in the log](#where-in-the-log)). |
 | `send(session, payload)` | Sends a response, delivered exactly once and in order if the session is open. |
 | `schedule_timer(id, at)`, `cancel_timer(id)` | Fires `on_timer(id)` at cluster time `at`, or doesn't. |
 | `close_session(session)` | Closes a session, with `CloseReason::Service`. |
@@ -160,6 +161,21 @@ impl Service for Tally {
 Other entries may come between the callback and its proposal, so a proposal says what it's for:
 an order's ID, not "the order just changed".
 
+## Where in the log
+
+`Ctx::index()` is the log index of the entry being applied, the same on every node and on replay.
+Kept in an audit record, or sent with a response, it says which entry made it, for `replay --to`
+to stop at in a capture (see [Operations][operations]). What to know of it:
+
+- **It isn't one callback's alone.** An entry may fire many timers, and a session the service closes
+  has its `on_session_close` within the same entry.
+- **It isn't a count.** It only goes up, but skips entries the service isn't told of.
+- **It may be used again after a disaster.** A promoted standby, or a cluster restored from a
+  backup, goes on from the index it had, which the lost cluster may have passed.
+- **It's new behaviour.** A service that begins to keep it, or send it, does so from a new
+  `service_version` on, as old and new nodes run side by side in a rolling upgrade (see
+  [Upgrades][upgrades]).
+
 ## Queries
 
 A read needn't go through the log. `on_query(session, query)` answers one from the state as
@@ -264,7 +280,7 @@ assert_eq!(ctx.take_effects(), [Effect::Send(session, b"ring".to_vec())]);
 Test `snapshot` and `restore` the same way: snapshot a state, restore it into a new service,
 and check the two behave alike, and that snapshotting the copy writes the same bytes.
 `Ctx::with_service_version` makes a context as if the cluster ran a given version, for testing
-an upgrade.
+an upgrade, and `Ctx::with_index` one as if applying the entry at a given index.
 
 The framework's own simulation tests a cluster under failures; it doesn't know your service. A
 test of your own that kills and restarts nodes under load, and checks nothing is lost or doubled,
@@ -340,4 +356,5 @@ echo service.
 
 [clients]: clients.md
 [first-service]: first-service.md
+[operations]: operations.md
 [upgrades]: upgrades.md

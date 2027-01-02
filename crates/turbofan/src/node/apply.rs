@@ -243,6 +243,7 @@ impl<S: Service> Node<S> {
     /// Runs a service callback, then its effects.
     pub(super) fn call(&mut self, callback: impl FnOnce(&mut S, &mut Ctx)) {
         self.ctx.now = self.state.time;
+        self.ctx.index = self.state.applied;
         self.ctx.service_version = self.state.service_version;
         callback(&mut self.service, &mut self.ctx);
         let mut effects = std::mem::take(&mut self.ctx.effects);

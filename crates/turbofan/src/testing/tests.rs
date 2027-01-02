@@ -506,3 +506,83 @@ fn a_session_with_renewed_credentials_survives_a_failover() {
     let refused = Event::Closed { reason: CloseReason::Refused, unapplied: 1 };
     assert_eq!(cluster.events(bob).last(), Some(&refused));
 }
+
+/// Keeps the index each callback was given, and what it was: a message `timers` sets two timers, due
+/// together, and `close` closes the session.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Indexed(Vec<(u64, String)>);
+
+impl Service for Indexed {
+    fn on_session_open(&mut self, ctx: &mut Ctx, session: SessionId, _principal: &[u8]) {
+        self.0.push((ctx.index(), format!("open {session}")));
+    }
+
+    fn on_session_close(&mut self, ctx: &mut Ctx, _session: SessionId, _reason: CloseReason) {
+        self.0.push((ctx.index(), "closed".to_owned()));
+    }
+
+    fn on_message(&mut self, ctx: &mut Ctx, session: SessionId, payload: &[u8]) {
+        self.0.push((ctx.index(), String::from_utf8(payload.to_vec()).unwrap()));
+        match payload {
+            b"timers" => (1..=2).for_each(|id| ctx.schedule_timer(id, ctx.now() + raft::nanos(MS))),
+            b"close" => ctx.close_session(session),
+            _ => {}
+        }
+    }
+
+    fn on_timer(&mut self, ctx: &mut Ctx, _id: u64) {
+        self.0.push((ctx.index(), "fired".to_owned()));
+    }
+
+    fn snapshot(&self) -> SnapshotWriter {
+        let lines: String = self.0.iter().map(|(index, what)| format!("{index},{what}\n")).collect();
+        Box::new(move |out| out.write_all(lines.as_bytes()))
+    }
+
+    fn restore(&mut self, from: &mut dyn Read) -> io::Result<()> {
+        let lines = io::read_to_string(from)?;
+        let parsed = lines.lines().map(|line| line.split_once(',').unwrap());
+        self.0 = parsed.map(|(index, what)| (index.parse().unwrap(), what.to_owned())).collect();
+        Ok(())
+    }
+}
+
+/// Every node gives a callback the same index, its entry's, through a failover and a restart from a
+/// snapshot: a session's own as it opens, one for timers that fire together, and one for a message
+/// and the close it asks for.
+#[test]
+fn callbacks_are_given_their_entrys_index() {
+    assert_eq!(Ctx::new(5).index(), 0);
+    assert_eq!(Ctx::new(5).with_index(7).index(), 7);
+
+    let mut cluster =
+        Builder::new(3).configure(|config| config.snapshot_every_entries = 10).build(|_| Indexed::default());
+    let alice = cluster.connect(b"alice").unwrap();
+    cluster.send_batch(alice, numbered(0, 25)).unwrap();
+    let all_have =
+        |c: &Cluster<Indexed>, count| c.ids().iter().all(|&id| c.service(id).is_none_or(|s| s.0.len() == count));
+    assert!(cluster.run_until(Duration::from_secs(1), |c| all_have(c, 26)));
+    cluster.run_for(10 * MS);
+    let old = cluster.leader().unwrap();
+    assert!(cluster.metrics(old).unwrap().snapshot_index > 0, "it snapshotted");
+    cluster.crash(old);
+    cluster.send(alice, b"timers").unwrap();
+    assert!(cluster.run_until(Duration::from_secs(2), |c| all_have(c, 29)));
+    cluster.restart(old);
+    cluster.send(alice, b"close").unwrap();
+    assert!(cluster.run_until(Duration::from_secs(2), |c| all_have(c, 31)));
+
+    let given = &cluster.service(old).unwrap().0;
+    for id in cluster.ids() {
+        assert_eq!(&cluster.service(id).unwrap().0, given, "node {id}");
+    }
+    let session = cluster.session(alice).unwrap();
+    assert_eq!(given[0], (session.0, format!("open {session}")));
+    let messages: Vec<u64> = given[1..=26].iter().map(|(index, _)| *index).collect();
+    assert!(messages.is_sorted_by(|a, b| a < b), "one each: {messages:?}");
+    let (timers, close) = (&given[27..29], &given[29..]);
+    assert!(timers[0].0 > messages[25]);
+    assert_eq!(timers[0], timers[1], "fired by one entry");
+    assert_eq!((close[0].1.as_str(), close[1].1.as_str()), ("close", "closed"));
+    assert_eq!(close[0].0, close[1].0, "closed by its entry");
+}
