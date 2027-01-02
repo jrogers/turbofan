@@ -23,6 +23,11 @@ if [[ ! -f $jar ]]; then
     fi
     mv "$jar.part" "$jar"
 fi
+# For scripts/trace.sh: where the jar is, once it's here.
+if [[ ${1:-} == --jar ]]; then
+    echo "$PWD/$jar"
+    exit
+fi
 models=("$@")
 [[ ${#models[@]} -gt 0 ]] || models=(doubt membersThree)
 for model in "${models[@]}"; do

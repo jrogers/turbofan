@@ -533,7 +533,7 @@ TornCrash(i) ==
     /\ torn < MaxTorn
     /\ \E k \in (first[i] - 1)..(Len(log[i]) - 1) :
           LET l == SubSeq(log[i], 1, Max({k, snap[i]}))
-          IN /\ Held(i, l)
+          IN /\ Held(i, l) = TRUE \* Compared, else TLC branches on each node that holds each entry.
              /\ log' = [log EXCEPT ![i] = l]
              /\ Restart(i, k)
     /\ torn' = torn + 1

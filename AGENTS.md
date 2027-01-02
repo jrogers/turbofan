@@ -49,7 +49,8 @@ before writing code.
 - A commit that changes a rule in `raft/` (who may vote, lead, commit, truncate, change members, answer a
   read or install a snapshot) changes `crates/turbofan/tla/Raft.tla` and the Veil actions it affects
   (`crates/turbofan/veil`) with it, or says in its message why they already allow it. Then run
-  `scripts/tla.sh` for the spec, and `lake build` in `veil/` for the models. A change to a function
+  `scripts/trace.sh` (a minute for 300 seeds: TLC follows runs of `raft/`'s nodes with the spec, and names a
+  seed the spec doesn't allow), `scripts/tla.sh` for the spec, and `lake build` in `veil/` for the models. A change to a function
   `aeneas/` proves (its comment says so): run `crates/turbofan/aeneas/translate.sh`, which fails if a
   proof breaks, and commit what it writes. CI runs none of these.
 - `scripts/fuzz.sh` fuzzes what the cluster reads from the network and its disk (`crates/turbofan/fuzz`,
