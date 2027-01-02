@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "turbofan"
-version = "0.15.7"
+version = "0.15.8"
 dependencies = [
  "crc32c",
  "metrics",
@@ -743,14 +743,14 @@ dependencies = [
 
 [[package]]
 name = "turbofan-sbe"
-version = "0.15.7"
+version = "0.15.8"
 dependencies = [
  "roxmltree",
 ]
 
 [[package]]
 name = "turbofan-simulator"
-version = "0.15.7"
+version = "0.15.8"
 dependencies = [
  "turbofan",
 ]
