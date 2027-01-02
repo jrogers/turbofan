@@ -61,6 +61,11 @@ workspace = true
 name = "cluster"
 harness = false
 
+# Runs itself as the nodes' binary: see its docs.
+[[test]]
+name = "cli"
+harness = false
+
 # Its tests run with the crate's: the service, and the gateway against a node over TCP.
 [[example]]
 name = "list_append"

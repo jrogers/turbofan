@@ -4,6 +4,15 @@ Notable changes to the published crates, `turbofan` and `turbofan-sbe`, which ar
 together at the same version. Before 1.0 a minor version (0.2.0) may break the API, and says how;
 a patch version (0.1.1) doesn't.
 
+## Unreleased
+
+### Fixed
+
+- The first message between two nodes since either started is no longer dropped, as it was once the
+  cluster had an epoch. Between followers that's a request for a vote, so with four voters or more, the
+  first election or `transfer-leadership` after a start, or a rolling restart, could fail, or take an
+  election timeout longer.
+
 ## 0.15.7 (2027-01-01)
 
 ### Added

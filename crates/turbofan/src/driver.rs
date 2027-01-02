@@ -1441,7 +1441,9 @@ async fn dial_peer(
     let failed = |error| faults.report(Fault::Peer { addr: addr.clone(), error });
     let mut batch = Vec::new();
     let mut redial = REDIAL;
-    loop {
+    // Taken from the queue, to go to the peer once it's dialled again.
+    let mut held = None;
+    'dial: loop {
         let dial = tls.borrow().as_ref().and_then(|t| t.dial.clone());
         let connected = tokio::time::timeout(HELLO_TIMEOUT, tls::connect(&addr, dial.as_ref(), node)).await;
         let connected = connected.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "dial timed out")));
@@ -1466,11 +1468,14 @@ async fn dial_peer(
         }
         redial = REDIAL;
         loop {
-            let Some(frame) = rx.recv().await else { return };
+            let next = if held.is_some() { held.take() } else { rx.recv().await };
+            let Some(frame) = next else { return };
             // Its epoch changed since its hello said: dialled again, for the peer to check the new
-            // one. Else one that said none would go on being taken for one of any cluster.
+            // one. Else one that said none would go on being taken for one of any cluster. The frame
+            // isn't dropped: often it's a vote asked for, the first thing a follower says to another.
             if hello.epoch() != epoch {
-                break;
+                held = Some(frame);
+                continue 'dial;
             }
             gather(frame, &mut rx, &mut batch);
             let written = async {
@@ -1534,6 +1539,31 @@ mod tests {
         let mut capture = appends(100);
         capture.captures.push(node::Capture { conn: 1, request_id: 1, to: 1 });
         assert!(!writes_inline(Fsync::Never, &[capture]));
+    }
+
+    /// Once the cluster's epoch is known, a peer told none is dialled again, and the frame that was
+    /// for it goes there: often a vote asked for, the first thing one follower says to another.
+    #[tokio::test]
+    async fn a_frame_goes_to_a_peer_dialled_again_for_a_new_epoch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let hello = Hello { service_id: 7, node_id: Some(NodeId(1)), epoch: Arc::default() };
+        let (tx, rx) = mpsc::channel(8);
+        let tls = tokio::sync::watch::channel(None).1;
+        let dial = dial_peer(addr, hello.clone(), Arc::default(), tls, None, rx, OnFault::default());
+        let dialling = tokio::spawn(dial);
+        let (mut first, _) = listener.accept().await.unwrap();
+        read_frame(&mut first).await.unwrap();
+        hello.epoch.store(9, Ordering::Relaxed);
+        let vote = [&3_u32.to_le_bytes()[..], b"ask"].concat();
+        tx.send(Frame::new(vote.clone())).await.unwrap();
+        let again = async {
+            let (mut again, _) = listener.accept().await.unwrap();
+            read_frame(&mut again).await.unwrap();
+            read_frame(&mut again).await.unwrap()
+        };
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), again).await.expect("sent again"), vote);
+        dialling.abort();
     }
 
     /// An unreachable peer is dialled less and less often, but at least once a [`MAX_REDIAL`].
