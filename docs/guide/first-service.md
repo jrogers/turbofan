@@ -92,6 +92,25 @@ What a service needs from outside (prices, a venue's acknowledgement) comes in a
 client, which puts it in the log. `Service::authenticate` is the exception: only the leader calls
 it, before anything is logged, so it may read a key file.
 
+Clippy can catch some of this. In the `clippy.toml` beside your service's `Cargo.toml`:
+
+```toml
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "iteration order differs between nodes: use a BTreeMap" },
+    { path = "std::collections::HashSet", reason = "iteration order differs between nodes: use a BTreeSet" },
+    { path = "std::hash::RandomState", reason = "seeded differently on each node" },
+]
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "differs between nodes: use Ctx::now" },
+    { path = "std::time::Instant::now", reason = "differs between nodes: use Ctx::now" },
+]
+```
+
+`cargo clippy` then warns wherever the crate uses one. Code that runs outside the service, such as a
+client, can: put `#[allow(clippy::disallowed_types, clippy::disallowed_methods)]` on its module. It's
+no proof: Clippy doesn't see what a dependency does, nor warn where the service calls a function in a
+module that allows them.
+
 ## Snapshots
 
 A node can't keep its log forever. Every `snapshot_every_entries` entries (100,000 by default)
